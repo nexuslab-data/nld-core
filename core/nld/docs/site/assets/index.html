@@ -13,8 +13,39 @@
         <a class="brand" href="#/" title="nld docs">
           <img class="brand-logo" src="./nld_mark.svg" alt="nld docs" />
         </a>
+        <a
+          class="platform-link"
+          id="platform-link"
+          href="../index.html"
+          data-label="Platform"
+          hidden
+          ><span class="nav-icon" data-icon="platform"></span
+          ><span class="nav-text">Platform</span></a
+        >
         <div class="project-name" id="project-name"></div>
-        <div class="search-box">
+        <div class="rail-tools">
+          <button
+            type="button"
+            class="rail-button"
+            data-rail="search"
+            data-label="Search"
+            aria-label="Search"
+            aria-expanded="false"
+          >
+            <span class="nav-icon" data-icon="search"></span>
+          </button>
+          <button
+            type="button"
+            class="rail-button"
+            data-rail="scope"
+            data-label="Namespace"
+            aria-label="Namespace"
+            aria-expanded="false"
+          >
+            <span class="nav-icon" data-icon="filter"></span>
+          </button>
+        </div>
+        <div class="search-box" id="search-box">
           <input
             id="search-input"
             type="search"
@@ -23,9 +54,17 @@
             spellcheck="false"
           />
         </div>
+        <div class="scope-box" id="scope-box"></div>
         <nav id="nav"></nav>
         <div class="sidebar-footer">
-          <button id="theme-toggle" type="button">Toggle theme</button>
+          <button id="theme-toggle" type="button" data-label="Toggle theme">
+            <span class="nav-icon" data-icon="theme"></span
+            ><span class="nav-text">Toggle theme</span>
+          </button>
+          <button id="sidebar-toggle" type="button" data-label="Reduce the sidebar">
+            <span class="nav-icon" data-icon="collapse"></span
+            ><span class="nav-text">Reduce the sidebar</span>
+          </button>
           <div class="generated-at" id="generated-at"></div>
         </div>
       </aside>
@@ -35,6 +74,7 @@
     </div>
     <script src="./docs.config.js"></script>
     <script src="./snapshot.js"></script>
+    <script src="./cockpit.js"></script>
     <script src="./app.js"></script>
   </body>
 </html>

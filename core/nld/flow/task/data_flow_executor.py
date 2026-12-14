@@ -13,6 +13,7 @@ from nld.flow.state.state_backend_connector_resolver import (
 from nld.logging.logger import NldLoggable
 from nld.parameters import ExecutionParameter, resolve_runtime_params
 from nld.parameters.parser import parse_parameters_from_cli
+from nld.scheduling import ExecutionPeriod
 from nld.task.context import NldExecutionContext
 from nld.task.context.request import TaskRequest
 from nld.utils import ModuleLoader, resolve_environment_variables
@@ -21,6 +22,7 @@ from .data_flow_task import (
     DATA_CONNECTOR_INIT_PARAM_SUFFIX,
     DataFlowTask,
 )
+from .execution_period_assigner import ExecutionPeriodAssigner
 
 
 def parse_parameters_from_cli_for_data_flow_task(
@@ -47,17 +49,23 @@ class DataFlowExecutor(NldLoggable):
         params: dict[str, Any] | None = None,
         extra_args: list[str] | None = None,
         planned_state_policy: str = PlannedStatePolicy.AUTO,
+        period_assigner: ExecutionPeriodAssigner | None = None,
+        forced_period: ExecutionPeriod | None = None,
     ):
         """Ensures data flow definition is coherent.
 
         Validates the data flow definition and initializes the flow execution
-        context.
+        context. The execution records the period it serves (ADR 0007):
+        ``forced_period`` when given (``nld flow execute --period``), else
+        the one ``period_assigner`` determines, else none.
         """
         super().__init__()
         self.namespaced_data_flow_definition = namespaced_data_flow_definition
         self.data_flow_definition = namespaced_data_flow_definition.model
         self.namespace = namespaced_data_flow_definition.namespace
         self.planned_state_policy = planned_state_policy
+        self.period_assigner = period_assigner
+        self.forced_period = forced_period
 
         # --- Step 1: Initialize NLD Execution Context if not set
         nld_context = NldExecutionContext.get_current()
@@ -235,10 +243,29 @@ class DataFlowExecutor(NldLoggable):
         # --- Step 5: Construction of the task (without state manager)
         task_inst = task_type(**init_params)
 
+        # --- Step 5.5: Record the period the execution serves, before the
+        # state manager reads it
+        self._assign_execution_period(task_inst.flow_execution_info)
+
         # --- Step 6: Initialize state manager after construction
         task_inst.init_state_manager()
 
         return task_inst
+
+    def _assign_execution_period(
+        self,
+        flow_execution_info: FlowExecutionInfo,
+    ) -> None:
+        """Set the period the execution serves: the forced one, else the assigned."""
+        if self.forced_period is not None:
+            flow_execution_info.period_key = self.forced_period.period_key
+            flow_execution_info.scheduled_at = self.forced_period.scheduled_at
+            self.log_info(f"Execution period: {self.forced_period.describe()}")
+        elif self.period_assigner is not None:
+            self.period_assigner.assign(
+                namespaced_data_flow_definition=self.namespaced_data_flow_definition,
+                flow_execution_info=flow_execution_info,
+            )
 
     def execute_data_flow_task(
         self,
@@ -438,6 +465,9 @@ def execute_data_flow(
         namespaced_data_flow_definition=namespaced_data_flow_definition,
         params=parse_parameters_from_cli_for_data_flow_task(
             namespaced_data_flow_definition.model,
+        ),
+        period_assigner=ExecutionPeriodAssigner(
+            execution_context=nld_execution_context,
         ),
     )
     data_flow_task = executor.init_data_flow_task(connections_should_be_opened=True)

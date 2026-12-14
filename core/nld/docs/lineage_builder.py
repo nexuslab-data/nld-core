@@ -37,7 +37,7 @@ def _compute_layers(digraph: nx.DiGraph) -> dict[str, int]:
     """
     layers: dict[str, int] = {}
     try:
-        ordered = list(nx.topological_sort(digraph))  # type: ignore[func-returns-value]
+        ordered = list(nx.topological_sort(digraph))  # type: ignore[func-returns-value, call-overload]
     except nx.NetworkXUnfeasible:
         # A cycle means the project is not deployable, but the picture is
         # still worth drawing, so fall back to a flat layout.

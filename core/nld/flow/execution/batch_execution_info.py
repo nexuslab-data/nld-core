@@ -5,7 +5,11 @@ from nld.pydantic import NldBaseModel
 
 
 class FlowExecutionInfoWrapper(NldBaseModel):
-    """Wraps the results of executing one or more flows."""
+    """Wraps the results of executing one or more flows.
+
+    ``period_keys`` are the periods of a ``nld flow execute --period`` run,
+    in the order they run, empty otherwise.
+    """
 
     namespace: str
     execution_order: list[str]
@@ -13,6 +17,7 @@ class FlowExecutionInfoWrapper(NldBaseModel):
     failed_flows: dict[str, str] = Field(default_factory=dict)
     skipped_flows: dict[str, str] = Field(default_factory=dict)
     skipped_views: list[str] = Field(default_factory=list)
+    period_keys: list[str] = Field(default_factory=list)
 
     @property
     def total_flows(self) -> int:

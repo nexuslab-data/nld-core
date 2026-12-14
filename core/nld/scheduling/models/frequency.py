@@ -4,10 +4,13 @@ from nld.utils import NldStrEnum
 class ExecutionFrequency(NldStrEnum):
     """Cadence at which a scheduled asset is intended to be executed.
 
-    This is declared metadata, never inferred from the trigger: a
-    flow-triggered asset carries no cron at all, and a cron only says when a
-    run fires, not the cadence the asset is meant to deliver to its consumers.
-    Reporting therefore reads this attribute, not the schedule syntax.
+    This is declared metadata, the cadence the asset is meant to deliver to
+    its consumers: a cron only says when a run fires. It stays declared, and
+    is never overwritten by the trigger. nld derives separately the cadence
+    the asset actually runs at, a ``ScheduleCadence`` (from the cron, or from
+    the predecessors of a flow-triggered asset), and
+    ``nld scheduling validate`` warns when the derived cadence is less
+    frequent than the declared one.
 
     ``INTRADAY`` means several runs a day but coarser than hourly (every few
     hours). ``ON_DEMAND`` means no intended cadence: the asset runs when it is

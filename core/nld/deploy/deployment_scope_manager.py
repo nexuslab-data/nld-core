@@ -5,6 +5,7 @@ from typing import Any, cast
 from pydantic import Field
 
 from nld.connector.base.connector import SQLDataConnector
+from nld.deploy.ensured_backend_tables import EnsuredBackendTables
 from nld.logging.logger import NldLoggable
 from nld.pydantic.base_model import NldBaseModel
 
@@ -63,16 +64,24 @@ class DeploymentScopeManager(NldLoggable):
     def __init__(
         self,
         connector: SQLDataConnector[Any],
+        ensured_backend_tables: EnsuredBackendTables | None = None,
     ) -> None:
         super().__init__()
         self._model_manager = connector.get_model_manager()
+        self._connector = connector
+        self._ensured_backend_tables = (
+            ensured_backend_tables
+            if ensured_backend_tables is not None
+            else EnsuredBackendTables()
+        )
 
     def ensure_table(
         self,
         metadata_schema: str,
     ) -> None:
         """Create the scope table if it does not exist."""
-        self._model_manager.create_table(
+        self._ensured_backend_tables.ensure_table(
+            connector=self._connector,
             model_class=DeploymentScopeRow,
             schema_name=metadata_schema,
             table_name=NLD_DEPLOYMENT_SCOPE_TABLE,

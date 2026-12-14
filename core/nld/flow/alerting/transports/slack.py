@@ -1,7 +1,6 @@
 from collections.abc import Mapping
 from typing import Any, ClassVar
-
-import requests
+from urllib.parse import urlsplit
 
 from nld.flow.alerting.env_var import transport_env_var
 from nld.flow.alerting.models import FlowAlert, FlowAlertLevel
@@ -144,10 +143,24 @@ class SlackAlertTransport(FlowAlertTransport):
             channel=str(channel) if channel is not None else None,
         )
 
+    @property
+    def secret_values(self) -> tuple[str, ...]:
+        """The webhook URL and its path, which ``requests`` quotes alone."""
+        path = urlsplit(self._webhook_url).path
+        if len(path) > 1:
+            return (self._webhook_url, path)
+        return (self._webhook_url,)
+
+    @property
+    def display_url(self) -> str:
+        """The webhook URL with its secret path masked."""
+        parts = urlsplit(self._webhook_url)
+        return f"{parts.scheme}://{parts.netloc}/***"
+
     def send(self, alert: FlowAlert) -> None:
-        response = requests.post(
+        self.post_json(
             self._webhook_url,
-            json=build_slack_payload(alert=alert),
-            timeout=self._timeout_seconds,
+            payload=build_slack_payload(alert=alert),
+            timeout_seconds=self._timeout_seconds,
+            display_url=self.display_url,
         )
-        response.raise_for_status()

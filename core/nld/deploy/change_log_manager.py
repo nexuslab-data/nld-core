@@ -10,6 +10,7 @@ from nld.deploy.change_file_models import (
     PendingChangeFile,
     directive_outcome_key,
 )
+from nld.deploy.ensured_backend_tables import EnsuredBackendTables
 from nld.logging.logger import NldLoggable
 from nld.pydantic.base_model import NldBaseModel
 from nld.utils.datetime_util import get_current_datetime
@@ -57,23 +58,31 @@ class DeploymentChangeLogManager(NldLoggable):
     def __init__(
         self,
         connector: SQLDataConnector[Any],
+        ensured_backend_tables: EnsuredBackendTables | None = None,
     ) -> None:
         super().__init__()
         self._connector = connector
         self._model_manager = connector.get_model_manager()
+        self._ensured_backend_tables = (
+            ensured_backend_tables
+            if ensured_backend_tables is not None
+            else EnsuredBackendTables()
+        )
 
     def ensure_table(
         self,
         metadata_schema: str,
     ) -> None:
         """Create the file and directive applied-log tables if they do not exist."""
-        self._model_manager.create_table(
+        self._ensured_backend_tables.ensure_table(
+            connector=self._connector,
             model_class=DeploymentChangeRow,
             schema_name=metadata_schema,
             table_name=NLD_DEPLOYMENT_CHANGE_TABLE,
             track_timestamps=True,
         )
-        self._model_manager.create_table(
+        self._ensured_backend_tables.ensure_table(
+            connector=self._connector,
             model_class=DeploymentChangeDirectiveRow,
             schema_name=metadata_schema,
             table_name=NLD_DEPLOYMENT_CHANGE_DIRECTIVE_TABLE,

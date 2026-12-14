@@ -1,7 +1,7 @@
 import sqlglot
 from sqlglot import exp
 
-from nld.utils.sqlglot.utils import quoted_column_def, quoted_table
+from nld.utils.sqlglot.utils import drop_expression, quoted_column_def, quoted_table
 
 
 class BaseSqlglotDDLBuilder:
@@ -195,12 +195,12 @@ class BaseSqlglotDDLBuilder:
         if_exists: bool = False,
     ) -> str:
         """Build a DROP TABLE statement."""
-        drop = exp.Drop(
-            this=quoted_table(
+        drop = drop_expression(
+            "TABLE",
+            quoted_table(
                 schema=schema,
                 table=table,
             ),
-            kind="TABLE",
             exists=if_exists,
         )
         return drop.sql(dialect=self._dialect)
@@ -213,12 +213,12 @@ class BaseSqlglotDDLBuilder:
         cascade: bool = False,
     ) -> str:
         """Build a DROP VIEW statement."""
-        drop = exp.Drop(
-            this=quoted_table(
+        drop = drop_expression(
+            "VIEW",
+            quoted_table(
                 schema=schema,
                 table=table,
             ),
-            kind="VIEW",
             exists=if_exists,
             cascade=cascade,
         )

@@ -3,6 +3,7 @@ from typing import Any, ClassVar, cast
 
 from nld.connector.base.connector import SQLDataConnector
 from nld.deploy import (
+    EnsuredBackendTables,
     NamespaceDeployScope,
     NamespaceDeployScopeError,
     resolve_deploy_target,
@@ -49,6 +50,7 @@ from nld.flow.graph.data_flow_graph import (
 from nld.flow.graph.scoped_data_flow_graph import ScopedDataFlowGraph
 from nld.flow.structure_generation import TargetStructureGenerator
 from nld.flow.utils import FlowUpdateStrategies
+from nld.governance.masking import MaskingPolicyResolver
 from nld.parameters.execution_params_def import ExecutionParameterDefinition
 from nld.pydantic import NldEntityLayout, NldNamespace, build_entity_key
 from nld.service import EntityTypeNames
@@ -145,11 +147,19 @@ class FlowDeployPlanner(StandardTask):
                 open_connection=True,
             ),
         )
+        # One memory of the checked backend tables per run: the change
+        # set hands it over to the executor applying it.
+        self._ensured_backend_tables = (
+            deploy_target_factory.ensured_backend_tables
+            if deploy_target_factory is not None
+            else EnsuredBackendTables()
+        )
         self._metadata_manager: FlowDeployMetadataManager = (
             metadata_manager
             if metadata_manager is not None
             else FlowDeployMetadataManager(
                 connector=self._metadata_backend_connector,
+                ensured_backend_tables=self._ensured_backend_tables,
             )
         )
 
@@ -164,7 +174,10 @@ class FlowDeployPlanner(StandardTask):
         self._deploy_target_factory = deploy_target_factory
 
         self.execution_context.load_entities(
-            entity_types=[EntityTypeNames.DATA_FLOW_DEFINITION]
+            entity_types=[
+                EntityTypeNames.DATA_FLOW_DEFINITION,
+                EntityTypeNames.MASKING_POLICY,
+            ],
         )
 
     @property
@@ -182,6 +195,10 @@ class FlowDeployPlanner(StandardTask):
                 metadata_schema=self._metadata_schema,
                 variables=resolve_variables(
                     project_variables=self.execution_context.project.variables,
+                ),
+                ensured_backend_tables=self._ensured_backend_tables,
+                masking_policy_resolver=MaskingPolicyResolver(
+                    registry=self.execution_context.entity_registry,
                 ),
             )
         return self._deploy_target_factory
@@ -232,6 +249,7 @@ class FlowDeployPlanner(StandardTask):
         )
         StructureMetadataBackendManager(
             metadata_connector=self._metadata_backend_connector,
+            ensured_backend_tables=self._ensured_backend_tables,
         ).ensure_metadata_tables(
             metadata_schema=self._metadata_schema,
         )
@@ -340,6 +358,7 @@ class FlowDeployPlanner(StandardTask):
                 pending_change_files=[],
                 scope=scope,
                 structures=[],
+                ensured_backend_tables=self._ensured_backend_tables,
             )
 
         self._log_change_set_metrics(
@@ -355,6 +374,7 @@ class FlowDeployPlanner(StandardTask):
             pending_change_files=pending_change_files,
             scope=scope,
             structures=structure_entries,
+            ensured_backend_tables=self._ensured_backend_tables,
         )
 
     # ------------------------------------------------------------------
@@ -653,6 +673,7 @@ class FlowDeployPlanner(StandardTask):
         """
         change_log_manager = DeploymentChangeLogManager(
             connector=self._metadata_backend_connector,
+            ensured_backend_tables=self._ensured_backend_tables,
         )
         change_log_manager.ensure_table(
             metadata_schema=self._metadata_schema,
@@ -751,6 +772,7 @@ class FlowDeployPlanner(StandardTask):
     ) -> list[StructureChangeEntry]:
         """Build structure entries for all in-scope structures."""
         structure_entries: list[StructureChangeEntry] = []
+        unmasked_sensitive_fields: list[str] = []
         renames_by_structure = group_field_renames_by_structure(
             pending_change_files=pending_change_files,
         )
@@ -837,9 +859,18 @@ class FlowDeployPlanner(StandardTask):
                 )
                 continue
 
+            unmasked_sensitive_fields.extend(
+                f"{structure_entity_id}.{entry}"
+                for entry in deploy_manager.get_unmasked_sensitive_fields(
+                    structure=desired_structure,
+                    namespace=namespace,
+                )
+            )
+
             if self._rebuild:
                 rebuild_statements = deploy_manager.compute_rebuild_statements(
                     structure=desired_structure,
+                    namespace=namespace,
                 )
                 structure_entries.append(
                     StructureChangeEntry(
@@ -937,12 +968,18 @@ class FlowDeployPlanner(StandardTask):
                     ddl_statements=[st.sql for st in change_set.statements],
                     dependent_views=change_set.dependent_views,
                     field_diffs=diff.field_diffs,
+                    masking_policy_diffs=diff.masking_policy_diffs,
                     namespace=namespace,
                     structure_name=desired_structure.name,
                     view_flows_to_execute=view_flows_to_execute,
                 ),
             )
 
+        if unmasked_sensitive_fields:
+            self.log_warn(
+                "Sensitive fields not masked in the warehouse: "
+                f"{unmasked_sensitive_fields}",
+            )
         return structure_entries
 
     def _resolve_view_flows(

@@ -46,3 +46,29 @@ def split_comma_separated_values(values: Iterable[str]) -> list[str]:
     """
     items = (item.strip() for value in values for item in value.split(","))
     return list(dict.fromkeys(item for item in items if item))
+
+
+def mask_values(
+    text: str,
+    values: Iterable[str],
+    mask: str = "***",
+) -> str:
+    """Replace every occurrence of each value in ``text`` with ``mask``.
+
+    Longer values are masked first, so a value that contains another one is
+    hidden whole. Empty values are ignored.
+
+    Example:
+        ``mask_values("post to /bot123:abc/send", ["123:abc"])`` returns
+        ``"post to /bot***/send"``.
+    """
+    for value in sorted(
+        {value for value in values if value},
+        key=len,
+        reverse=True,
+    ):
+        text = text.replace(
+            value,
+            mask,
+        )
+    return text

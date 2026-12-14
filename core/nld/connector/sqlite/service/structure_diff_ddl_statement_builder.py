@@ -77,8 +77,10 @@ class SQLiteStructureDiffDDLStatementBuilder(BaseStructureDiffDDLStatementBuilde
         self,
         structure: Structure,
         schema_name: str,
+        masking_policies: dict[str, str] | None = None,
     ) -> list[DDLStatement]:
         """Generate a CREATE TABLE statement and its indexes."""
+        self._refuse_masking_policies(masking_policies=masking_policies)
         columns = [
             (
                 field.name,
@@ -190,10 +192,7 @@ class SQLiteStructureDiffDDLStatementBuilder(BaseStructureDiffDDLStatementBuilde
                             or field_diff.data_type_to
                             or "TEXT"
                         ),
-                        # SQLite refuses NOT NULL without a default on ADD
-                        # COLUMN: a mandatory new column lands through the
-                        # rebuild instead.
-                        not_null=False,
+                        not_null=field_diff.nullable_to is False,
                         default_value=field_diff.default_to,
                     ),
                     description=f"Add column {field_diff.field_name}",

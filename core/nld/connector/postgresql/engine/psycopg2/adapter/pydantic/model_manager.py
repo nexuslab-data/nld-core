@@ -560,7 +560,40 @@ class NldBaseModelPostgreSQLManager(NldBaseModelManager):
         if limit is not None:
             query_str += f" LIMIT {literal_value(limit, dialect=POSTGRES_DIALECT)}"
 
-        result = self.connector.execute_query(query_str)
+        return self.read_models_from_query(
+            model_class=model_class,
+            query=query_str,
+        )
+
+    def get_table_reference(
+        self,
+        schema_name: str,
+        table_name: str,
+    ) -> str:
+        """Render a quoted PostgreSQL table reference."""
+        return quote_table(
+            schema=schema_name,
+            table=table_name,
+            dialect=POSTGRES_DIALECT,
+        )
+
+    def render_sql_literal(
+        self,
+        value: Any,
+    ) -> str:
+        """Render a PostgreSQL literal, prepared the way it is stored."""
+        return literal_value(
+            self._prepare_value(value),
+            dialect=POSTGRES_DIALECT,
+        )
+
+    def read_models_from_query(
+        self,
+        model_class: type[NldBaseModel],
+        query: str,
+    ) -> list[NldBaseModel]:
+        """Read model instances from the rows a SELECT returns."""
+        result = self.connector.execute_query(query)
 
         # Use the raw records helper rather than the pandas DataFrame view:
         # pandas would promote NULLs in numeric columns to NaN (which

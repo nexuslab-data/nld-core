@@ -105,6 +105,10 @@ class FlowStateManagerFactory(NldMixIn):
             ImplementationException: If the combination is not available
         """
         kwargs["flow_started_at"] = flow_execution_info.started_at
+        # The period the execution serves (ADR 0007), for the managers that
+        # declare it: by_target_period rolls its window from it.
+        kwargs["scheduled_at"] = flow_execution_info.scheduled_at
+        kwargs["period_key"] = flow_execution_info.period_key
 
         execution_state_manager = (
             self.execution_state_manager_factory.create_execution_state_manager(

@@ -10,6 +10,7 @@ from nld.deploy import (
     DeploymentLockManager,
     DeploymentScopeManager,
     DeploymentScopeRow,
+    EnsuredBackendTables,
     NamespaceDeployScope,
     resolve_lock_keys,
     resolve_namespace_deploy_scope,
@@ -32,6 +33,7 @@ from nld.deploy.change_log_manager import (
     DeploymentChangeLogManager,
 )
 from nld.exceptions import NldRuntimeException
+from nld.governance.masking import MaskingPolicyResolver
 from nld.parameters.execution_params_def import ExecutionParameterDefinition
 from nld.pydantic.namespace import build_entity_key
 from nld.service import EntityTypeNames
@@ -128,7 +130,15 @@ class StructureDeployExecutor(StandardTask):
         self._rebuild = rebuild
         self._deploy_target_factory: StructureDeployTargetFactory | None = None
         self._change_log: tuple[DeploymentChangeLogManager, str] | None = None
-        self.execution_context.load_entities(entity_types=[EntityTypeNames.STRUCTURE])
+        # Every step of the run shares one memory of the checked backend
+        # tables, so that each table is checked once per run.
+        self._ensured_backend_tables = EnsuredBackendTables()
+        self.execution_context.load_entities(
+            entity_types=[
+                EntityTypeNames.STRUCTURE,
+                EntityTypeNames.MASKING_POLICY,
+            ],
+        )
 
     def run(self, **kwargs: Any) -> bool | list[StructureChangeEntry]:
         """Deploy or preview the in-scope structures.
@@ -204,6 +214,7 @@ class StructureDeployExecutor(StandardTask):
         skipped: dict[str, str] = {}
         succeeded_count = 0
         preview_entries: list[StructureChangeEntry] = []
+        unmasked_sensitive_fields: list[str] = []
         if not self._preview:
             self._start_run_record(
                 deployment_id=deployment_id,
@@ -237,10 +248,18 @@ class StructureDeployExecutor(StandardTask):
                 [],
             )
             if self._preview:
-                preview_entry = self._preview_structure(
-                    deploy_manager=self._get_deploy_manager(
-                        namespace=namespaced_structure.namespace,
+                preview_manager = self._get_deploy_manager(
+                    namespace=namespaced_structure.namespace,
+                )
+                unmasked_sensitive_fields.extend(
+                    self._list_unmasked_sensitive_fields(
+                        deploy_manager=preview_manager,
+                        namespaced_structure=namespaced_structure,
+                        structure_full_name=structure_full_name,
                     ),
+                )
+                preview_entry = self._preview_structure(
+                    deploy_manager=preview_manager,
                     namespaced_structure=namespaced_structure,
                     pending_field_renames=pending_field_renames,
                     pending_structure_renames=pending_structure_renames,
@@ -274,6 +293,13 @@ class StructureDeployExecutor(StandardTask):
                 # instead of aborting the run with its record open.
                 deploy_manager = self._get_deploy_manager(
                     namespace=namespaced_structure.namespace,
+                )
+                unmasked_sensitive_fields.extend(
+                    self._list_unmasked_sensitive_fields(
+                        deploy_manager=deploy_manager,
+                        namespaced_structure=namespaced_structure,
+                        structure_full_name=structure_full_name,
+                    ),
                 )
                 result = deploy_manager.deploy(
                     namespaced_structure=namespaced_structure,
@@ -309,6 +335,12 @@ class StructureDeployExecutor(StandardTask):
                 self.log_info(
                     f"Structure '{namespaced_structure.model.name}' is in sync"
                 )
+
+        if unmasked_sensitive_fields:
+            self.log_warn(
+                "Sensitive fields not masked in the warehouse: "
+                f"{unmasked_sensitive_fields}",
+            )
 
         if self._preview:
             if preview_entries:
@@ -353,6 +385,21 @@ class StructureDeployExecutor(StandardTask):
             )
 
         return True
+
+    @staticmethod
+    def _list_unmasked_sensitive_fields(
+        deploy_manager: StructureDeployManager,
+        namespaced_structure: NamespacedStructure,
+        structure_full_name: str,
+    ) -> list[str]:
+        """List the sensitive fields of a structure the warehouse leaves unmasked."""
+        return [
+            f"{structure_full_name}.{entry}"
+            for entry in deploy_manager.get_unmasked_sensitive_fields(
+                structure=namespaced_structure.model,
+                namespace=namespaced_structure.namespace,
+            )
+        ]
 
     # ------------------------------------------------------------------
     # Preview
@@ -423,6 +470,7 @@ class StructureDeployExecutor(StandardTask):
             ddl_statements=[statement.sql for statement in change_set.statements],
             dependent_views=change_set.dependent_views,
             field_diffs=change_set.diff.field_diffs,
+            masking_policy_diffs=change_set.diff.masking_policy_diffs,
             namespace=namespaced_structure.namespace,
             structure_name=structure.name,
         )
@@ -487,6 +535,10 @@ class StructureDeployExecutor(StandardTask):
             variables=resolve_variables(
                 project_variables=self.execution_context.project.variables,
             ),
+            ensured_backend_tables=self._ensured_backend_tables,
+            masking_policy_resolver=MaskingPolicyResolver(
+                registry=self.execution_context.entity_registry,
+            ),
         )
 
     def _resolve_sql_connector(
@@ -548,6 +600,7 @@ class StructureDeployExecutor(StandardTask):
             )
         change_log_manager = DeploymentChangeLogManager(
             connector=metadata_connector,
+            ensured_backend_tables=self._ensured_backend_tables,
         )
         change_log_manager.ensure_table(
             metadata_schema=change_log_schema,
@@ -612,6 +665,7 @@ class StructureDeployExecutor(StandardTask):
         )
         DeploymentScopeManager(
             connector=self._get_metadata_connector(),
+            ensured_backend_tables=self._ensured_backend_tables,
         ).record(
             metadata_schema=metadata_schema,
             row=DeploymentScopeRow.build(
@@ -649,6 +703,7 @@ class StructureDeployExecutor(StandardTask):
             scope_description += f", structure '{self._name}'"
         return DeploymentLockManager(
             connector=self._get_metadata_connector(),
+            ensured_backend_tables=self._ensured_backend_tables,
         ).hold(
             metadata_schema=metadata_schema,
             lock_keys=self._resolve_lock_keys(deploy_scope=deploy_scope),
@@ -732,7 +787,10 @@ class StructureDeployExecutor(StandardTask):
         if metadata_schema is None:
             return None
         return (
-            StructureMetadataBackendManager(metadata_connector=metadata_connector),
+            StructureMetadataBackendManager(
+                metadata_connector=metadata_connector,
+                ensured_backend_tables=self._ensured_backend_tables,
+            ),
             metadata_schema,
         )
 

@@ -359,6 +359,10 @@ class Structure(NldNamedBaseModel):
             for field in self.get_fields_with_characterisation(characterisation)
         ]
 
+    def get_sensitive_field_names(self) -> list[str]:
+        """Get the names of the sensitive fields, template fields included."""
+        return [field.name for field in self.get_all_fields() if field.is_sensitive()]
+
     def get_field_name_with_characterisation(
         self,
         characterisation: str,
@@ -733,13 +737,21 @@ class Structure(NldNamedBaseModel):
                 all_tags.append(tag)
         return all_tags
 
-    def get_deployable_characterisations(self) -> list[StructureCharacterisation]:
+    def get_deployable_characterisations(
+        self,
+        include_primary_key_unique: bool = True,
+    ) -> list[StructureCharacterisation]:
         """Get the structure characterisations that drive deployment DDL.
 
         A field-level ``unique`` characterisation expands into a
         single-column unique constraint named per the engine's
         default convention (``<table>_<column>_key``), so its DDL and
         the read-back constraint compare equal on every deploy.
+
+        Engines that refuse a unique constraint on exactly the primary
+        key's columns pass ``include_primary_key_unique=False``: the
+        expansion is then skipped for the field that alone forms the
+        primary key, which already declares that uniqueness.
         """
         deployable = list(self.characterisations)
         declared_unique_fields = {
@@ -748,10 +760,20 @@ class Structure(NldNamedBaseModel):
             for field_name in (characterisation.linked_fields or [])
             if characterisation.characterisation == "unique"
         }
+        primary_key = self.get_characterisation(
+            StructureCharacterisationDefinitionNames.PRIMARY_KEY,
+        )
+        primary_key_field_names = (
+            primary_key.linked_fields if primary_key is not None else None
+        )
         for field in self.get_all_fields():
             if not field.has_characterisation("unique"):
                 continue
             if field.name in declared_unique_fields:
+                continue
+            if not include_primary_key_unique and primary_key_field_names == [
+                field.name
+            ]:
                 continue
             deployable.append(
                 StructureCharacterisation(

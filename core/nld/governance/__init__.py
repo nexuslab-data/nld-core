@@ -7,6 +7,13 @@ from .lookup import (
     resolve_structure_owner_declaration,
     resolve_structure_technical_owners,
 )
+from .masking import (
+    MaskingPolicy,
+    MaskingPolicyResolver,
+    NamespacedMaskingPolicy,
+    ResolvedFieldMaskingPolicy,
+    ResolvedMaskingPolicies,
+)
 from .ownership import (
     FlowOwner,
     NamespacedFlowOwner,
@@ -17,9 +24,14 @@ from .ownership import (
 
 __all__ = [
     "FlowOwner",
+    "MaskingPolicy",
+    "MaskingPolicyResolver",
     "NamespacedFlowOwner",
+    "NamespacedMaskingPolicy",
     "NamespacedStructureOwner",
     "OwnerBase",
+    "ResolvedFieldMaskingPolicy",
+    "ResolvedMaskingPolicies",
     "ResolvedOwner",
     "StructureOwner",
     "build_flow_graph",

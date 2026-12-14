@@ -37,26 +37,38 @@ class RebuildStrategyBuilder:
         self._deploy_schema = deploy_schema
         self._backup_suffix = backup_suffix
 
+    def build_backup_table_name(
+        self,
+        table_name: str,
+    ) -> str:
+        """Return the name the archived table takes during the swap."""
+        return f"{table_name}__nld_backup_{self._backup_suffix}"
+
     def build_backup_statements(
         self,
         structure: Structure,
         current: Structure,
+        masking_policies: dict[str, str] | None = None,
     ) -> list[DDLStatement]:
         """Build the backup-create-reinsert statements of the REBUILD strategy.
 
         Fail-safe ordering: the new table is fully built and loaded
         before the old one moves, so a failure before the swap leaves
         the original serving, and a leftover working copy is dropped
-        on the next attempt. The swap itself runs atomically on
-        engines with transactional DDL (PostgreSQL); elsewhere a crash
-        between its statements can leave the archived copy as the only
-        table. The old table is archived (retained) as
+        on the next attempt. On engines declaring
+        ``rebuild_in_transaction`` (PostgreSQL) the caller runs the
+        whole sequence in one transaction, so a failure at any point
+        keeps the original; elsewhere a crash between the swap
+        statements can leave the archived copy as the only table.
+        The old table is archived (retained) as
         ``<name>__nld_backup_<ts>``, never dropped. Comparable
         structure characterisations are re-added on the swapped-in
-        table from the desired definition.
+        table from the desired definition. The masking policies are
+        inlined in the working copy's CREATE and follow the rename, so
+        the promoted table is never readable unmasked.
         """
         new_table_name = f"{structure.name}__nld_new"
-        backup_table_name = f"{structure.name}__nld_backup_{self._backup_suffix}"
+        backup_table_name = self.build_backup_table_name(table_name=structure.name)
 
         # A crashed earlier rebuild can leave a stale working copy
         # behind; it was never promoted, so dropping it is safe and
@@ -114,6 +126,7 @@ class RebuildStrategyBuilder:
             self._ddl_statement_builder.build_create_table_statements(
                 structure=bare_structure,
                 schema_name=self._deploy_schema,
+                masking_policies=masking_policies,
             ),
         )
 
@@ -169,7 +182,9 @@ class RebuildStrategyBuilder:
                 constraint_name=characterisation.name,
                 linked_fields_to=characterisation.linked_fields,
             )
-            for characterisation in structure.get_deployable_characterisations()
+            for characterisation in structure.get_deployable_characterisations(
+                include_primary_key_unique=(self._capabilities.unique_on_primary_key),
+            )
             if characterisation.characterisation in comparable_types
             and characterisation.characterisation not in inlined_types
         ]
@@ -189,6 +204,7 @@ class RebuildStrategyBuilder:
     def build_drop_and_recreate_statements(
         self,
         structure: Structure,
+        masking_policies: dict[str, str] | None = None,
     ) -> list[DDLStatement]:
         """Compute the drop-and-recreate statements of the rebuild mode."""
         return [
@@ -199,4 +215,5 @@ class RebuildStrategyBuilder:
         ] + self._ddl_statement_builder.build_create_table_statements(
             structure=structure,
             schema_name=self._deploy_schema,
+            masking_policies=masking_policies,
         )

@@ -67,6 +67,8 @@ class DuckDBConnectorDefinition(ConnectorDefinition):
         "INT2": "SMALLINT",
         "INT4": "INTEGER",
         "INT8": "BIGINT",
+        # DuckDB stores and reads back every TEXT column as VARCHAR.
+        "TEXT": "VARCHAR",
         "TIMESTAMPTZ": "TIMESTAMP WITH TIME ZONE",
     }
     # Types whose precision is fixed by the engine and never reported.

@@ -42,7 +42,8 @@ class SQLRenderEntry(NldNamedBaseModel):
             )
 
         try:
-            return Template(pattern).render(**context).strip()
+            template: Template = Template(pattern)
+            return template.render(**context).strip()
         except Exception as e:
             raise ValueError(
                 f"Failed to render file name with pattern "

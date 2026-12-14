@@ -37,5 +37,11 @@ class StructureNamespaceConfig(NamespaceMappingConfig[StructureNamespaceMapping]
         """
         mapping = self.find_mapping(namespace=namespace)
         if mapping is None:
-            raise ValueError(f"Namespace '{namespace}' not found in structure config")
+            mapped_namespaces = ", ".join(sorted(self.get_namespaces())) or "none"
+            raise ValueError(
+                f"No structure mapping found for namespace '{namespace}'. Declare a "
+                f"'structure' entry for it, a parent namespace or '.' in the "
+                f"'namespaces' block of nld_project.yml. "
+                f"Mapped namespaces: {mapped_namespaces}.",
+            )
         return mapping

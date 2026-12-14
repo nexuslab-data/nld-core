@@ -122,6 +122,7 @@ def load_catalog_projects(
     *,
     entity_types: list[str] | None = None,
     config_folder_path: str | Path | None = None,
+    exclude_root: str | Path | None = None,
 ) -> dict[str, Project]:
     """Load every project listed in an nld project catalog.
 
@@ -158,9 +159,12 @@ def load_catalog_projects(
     base = Path(catalog_dir)
     if catalog.projects_base_path is not None:
         base = base / catalog.projects_base_path
+    excluded_root = os.path.realpath(exclude_root) if exclude_root else None
     projects: dict[str, Project] = {}
     for name, entry in catalog.projects.items():
         root = Path(os.path.normpath(base / entry.path))
+        if excluded_root is not None and os.path.realpath(root) == excluded_root:
+            continue
         projects[name] = load_project(
             root,
             entity_types=entity_types,

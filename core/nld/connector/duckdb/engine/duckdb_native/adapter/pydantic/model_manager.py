@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import json
+from typing import TYPE_CHECKING, Any, get_origin
 
 from nld.connector.duckdb.engine.duckdb_native.connector import (
     DuckDBSQLConnector,
@@ -20,6 +21,19 @@ if TYPE_CHECKING:
     from nld.structure import Structure
 
 from nld.connector.duckdb.constants import DUCKDB_DIALECT
+
+
+def _get_json_serialized_fields(model_class: type[NldBaseModel]) -> list[str]:
+    """Return the fields written as JSON, which DuckDB hands back as text."""
+    fields = []
+    for field_name, field_info in model_class.model_fields.items():
+        unwrapped = NldBaseModel._unwrap_optional(field_info.annotation)
+        candidate = get_origin(unwrapped) or unwrapped
+        if isinstance(candidate, type) and issubclass(
+            candidate, dict | list | NldBaseModel
+        ):
+            fields.append(field_name)
+    return fields
 
 
 class NldBaseModelDuckDBManager(NldBaseModelManager):
@@ -323,14 +337,52 @@ class NldBaseModelDuckDBManager(NldBaseModelManager):
                 raise TypeError(f"limit must be int, got {type(limit).__name__}")
             query_str += f" LIMIT {literal_value(limit, dialect=DUCKDB_DIALECT)}"
 
-        result = self.connector.execute_query(query_str)
+        return self.read_models_from_query(
+            model_class=model_class,
+            query=query_str,
+        )
+
+    def get_table_reference(
+        self,
+        schema_name: str,
+        table_name: str,
+    ) -> str:
+        """Render a quoted DuckDB table reference."""
+        return quote_table(
+            schema=schema_name,
+            table=table_name,
+            dialect=DUCKDB_DIALECT,
+        )
+
+    def render_sql_literal(
+        self,
+        value: Any,
+    ) -> str:
+        """Render a DuckDB literal, prepared the way it is stored."""
+        return literal_value(
+            self._prepare_value(value),
+            dialect=DUCKDB_DIALECT,
+        )
+
+    def read_models_from_query(
+        self,
+        model_class: type[NldBaseModel],
+        query: str,
+    ) -> list[NldBaseModel]:
+        """Read model instances from the rows a SELECT returns."""
+        result = self.connector.execute_query(query)
 
         # Use the raw records helper rather than the pandas DataFrame view:
         # pandas promotes NULLs in numeric/timestamp columns to NaN (a float),
         # which Pydantic then rejects on ``int | None`` / ``datetime | None``
         # fields with "'float' object cannot be interpreted as an integer".
+        json_fields = _get_json_serialized_fields(model_class)
+
         models = []
         for row in result.get_result_records():
+            for field_name in json_fields:
+                if isinstance(row.get(field_name), str) and row[field_name]:
+                    row[field_name] = json.loads(row[field_name])
             models.append(model_class.model_validate(row))
 
         return models

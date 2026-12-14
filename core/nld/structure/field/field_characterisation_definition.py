@@ -29,6 +29,7 @@ class FieldCharacterisationDefinitionAttributesNames(NldStrEnum):
     """Default Field Characterisation Names"""
 
     ENFORCED = "enforced"
+    MASKING_POLICY = "masking_policy"
 
 
 class FieldCharacterisationDefinitionNames(NldStrEnum):
@@ -51,6 +52,8 @@ class FieldCharacterisationDefinitionNames(NldStrEnum):
 
     EXCLUDE_FROM_UPSERT_MATCH = "exclude_from_upsert_match"
     EXCLUDE_FROM_UPSERT_UPDATE = "exclude_from_upsert_update"
+
+    SENSITIVE = "sensitive"
 
 
 class FieldCharacterisationDefinitions:
@@ -183,6 +186,19 @@ class FieldCharacterisationDefinitions:
         ),
         allowed_attributes=[],
         applicable_to_single_field_per_structure=True,
+    )
+
+    """Governance characterisations"""
+    SENSITIVE = FieldCharacterisationDefinition(
+        name=FieldCharacterisationDefinitionNames.SENSITIVE.name,
+        description=(
+            "Field holds sensitive or personal data: nld masks its values "
+            "wherever it displays or persists row values"
+        ),
+        allowed_attributes=[
+            FieldCharacterisationDefinitionAttributesNames.MASKING_POLICY,
+        ],
+        applicable_to_single_field_per_structure=False,
     )
 
 

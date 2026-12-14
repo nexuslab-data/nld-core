@@ -11,6 +11,7 @@ from .structure_diff import (
     CharacterisationDiff,
     DiffAction,
     FieldDiff,
+    MaskingPolicyDiff,
     StructureDiff,
 )
 from .structure_diff_computer import StructureDiffComputer
@@ -40,6 +41,7 @@ __all__ = [
     "DiffAction",
     "DriftReport",
     "FieldDiff",
+    "MaskingPolicyDiff",
     "StructureChangeEntry",
     "StructureChangeSet",
     "StructureDeployAction",

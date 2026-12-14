@@ -57,11 +57,23 @@ open_browser = click.option(
     help="Open the served site in the default browser",
 )
 
-state_ttl = click.option(
-    "--state-ttl",
-    "state_ttl",
-    type=int,
-    help="Seconds a collected live state is served from cache (default: 60)",
+sync_interval = click.option(
+    "--sync-interval",
+    "sync_interval",
+    type=click.IntRange(min=0, max=7 * 24 * 60),
+    help="Sync the live state into the store every this many minutes, 0 to "
+    "switch the automatic sync off; replaces the schedule set on the Admin page "
+    "(default: that schedule, off until switched on)",
+    default=None,
+    required=False,
+)
+
+state_store = click.option(
+    "--state-store",
+    "state_store",
+    type=str,
+    help="DuckDB file the synced live state is kept in, or 'memory' "
+    "(default: output/nld-docs-state/<env>[-<profile>].duckdb under the project)",
     default=None,
     required=False,
 )
@@ -109,4 +121,31 @@ state_source = click.option(
     "--state-url is given, otherwise none)",
     default=None,
     required=False,
+)
+
+profile_name = click.option(
+    "--profile-name",
+    "profile_name",
+    type=str,
+    help="Connection profile the live state is read through "
+    "(default: the one the environment declares)",
+    default=None,
+    required=False,
+)
+
+history_runs = click.option(
+    "--history-runs",
+    "history_runs",
+    type=click.IntRange(min=1),
+    help="Executions read per flow, newest first (default: 1000)",
+    default=None,
+    required=False,
+)
+
+with_state = click.option(
+    "--with-state",
+    "with_state",
+    is_flag=True,
+    default=False,
+    help="Collect every project's live state and publish it with the sites",
 )

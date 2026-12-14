@@ -182,14 +182,29 @@ class FlowDataQualityService(NldMixIn):
         results: list[DataQualityCheckResult] = []
         for check in self.checks:
             rule = self._registry.get(name=check.rule)
+            result = rule.evaluate(
+                check=check,
+                context=self._context,
+                measures=measured_values,
+            )
             results.append(
-                rule.evaluate(
-                    check=check,
+                self._mask_sensitive_result(
+                    result=result,
                     context=self._context,
-                    measures=measured_values,
                 ),
             )
         return results
+
+    def _mask_sensitive_result(
+        self,
+        result: DataQualityCheckResult,
+        context: DataQualityContext,
+    ) -> DataQualityCheckResult:
+        """Mask the observed value of a result on a sensitive column."""
+        masked = context.mask_value(column=result.column, value=result.observed)
+        if masked is result.observed:
+            return result
+        return result.model_copy(update={"observed": masked})
 
     def _measure(self, context: DataQualityContext) -> dict[str, Any]:
         """Run the combined measurement query and return values by alias."""

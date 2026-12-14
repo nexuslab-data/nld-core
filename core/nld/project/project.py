@@ -422,6 +422,8 @@ class Project(NldBaseModel):
     additional_entity_paths: list[str] = Field(default_factory=list)
     root_folder_path: str
     name: str
+    # What people call the project, where ``name`` is what tools call it.
+    display_name: str | None = None
     entity_path: str = "."
     entity_registry: NldEntityRegistry = Field(
         default_factory=lambda: NldEntityRegistry()
@@ -493,6 +495,11 @@ class Project(NldBaseModel):
         return value
 
     @property
+    def title(self) -> str:
+        """The name shown to people: ``display_name``, else ``name``."""
+        return self.display_name or self.name
+
+    @property
     def entities_root_folder_path(self) -> str:
         """Get the full path to the entities root folder."""
         return os.path.normpath(os.path.join(self.root_folder_path, self.entity_path))
@@ -536,6 +543,7 @@ class Project(NldBaseModel):
         root_folder_path = os.path.normpath(root_path)
         _reject_legacy_config_files(root_path=root_folder_path)
         name = from_dict.get("name")
+        display_name = from_dict.get("display_name")
         version = from_dict.get("version")
         entity_path = from_dict.get("entity_path", ".")
         metadata_backend_connector = from_dict.get("metadata_backend_connector")
@@ -602,6 +610,7 @@ class Project(NldBaseModel):
             additional_entity_paths=declared_entity_paths,
             root_folder_path=root_folder_path,
             name=name,
+            display_name=display_name,
             metadata_backend_connector=metadata_backend_connector,
             version=version,
             entity_path=entity_path,

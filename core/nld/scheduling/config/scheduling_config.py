@@ -4,9 +4,21 @@ from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from nld.pydantic import NamespaceMappingConfig, NldBaseModel
 from nld.scheduling.models.trigger import SchedulingExecutionState
+from nld.utils import NldStrEnum
 
 DEFAULT_ALERT_ON: list[SchedulingExecutionState] = ["FAILED"]
 DEFAULT_MAX_ATTEMPTS = 1
+
+
+class ReadBuilderCheckLevel(NldStrEnum):
+    """Severity of the ``read_builder_not_predecessor`` scheduling check."""
+
+    ERROR = "error"
+    OFF = "off"
+    WARNING = "warning"
+
+
+DEFAULT_READ_BUILDER_CHECK = ReadBuilderCheckLevel.WARNING
 
 
 class AlertingConfig(NldBaseModel):
@@ -132,11 +144,13 @@ class SchedulingNamespaceMapping(NldBaseModel):
     """Scheduling defaults applying to every scheduled flow of a namespace.
 
     ``alerting`` is absent, not empty, when a level declares nothing about it:
-    the two are told apart on purpose, see ``AlertingConfig``.
+    the two are told apart on purpose, see ``AlertingConfig``. The same goes
+    for ``read_builder_check``: absent means "not declared at this level".
     """
 
     max_attempts: int = Field(default=DEFAULT_MAX_ATTEMPTS, ge=1, le=10)
     alerting: AlertingConfig | None = None
+    read_builder_check: ReadBuilderCheckLevel | None = None
 
 
 class SchedulingNamespaceConfig(NamespaceMappingConfig[SchedulingNamespaceMapping]):
@@ -165,6 +179,9 @@ class SchedulingNamespaceConfig(NamespaceMappingConfig[SchedulingNamespaceMappin
           "*.extraction":
             scheduling:
               max_attempts: 2
+          "*.report":
+            scheduling:
+              read_builder_check: error
     """
 
     def get_max_attempts(self, namespace: str) -> int:
@@ -201,3 +218,18 @@ class SchedulingNamespaceConfig(NamespaceMappingConfig[SchedulingNamespaceMappin
         if alerting_key is None:
             return None
         return self.mappings[alerting_key].alerting
+
+    def get_read_builder_check(self, namespace: str) -> ReadBuilderCheckLevel:
+        """Return the severity of the read-builder check for a namespace.
+
+        Like ``find_alerting_key``, this walks past the levels that do not
+        declare ``read_builder_check`` instead of stopping at the nearest
+        mapping: a ``"*.extraction": {max_attempts: 2}`` mapping must not
+        silently reset an ``error`` declared at the root. The built-in default
+        applies when no level declares it.
+        """
+        for key in self.find_matching_keys(namespace=namespace):
+            level = self.mappings[key].read_builder_check
+            if level is not None:
+                return level
+        return DEFAULT_READ_BUILDER_CHECK

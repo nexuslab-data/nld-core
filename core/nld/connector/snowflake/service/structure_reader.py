@@ -2,7 +2,11 @@ from typing import Any
 
 import pandas as pd
 
-from nld.connector.base import normalize_comparable_type_size
+from nld.connector.base import (
+    LiveMaskingPolicy,
+    MaskingPolicyState,
+    normalize_comparable_type_size,
+)
 from nld.connector.base.exceptions import QueryExecutionException
 from nld.connector.base.structure_reader import (
     SQLConnectorStructureReader,
@@ -27,6 +31,9 @@ from nld.structure.structure.structure_characterisation_def import (
 # SHOW commands return at most 10K rows; a result at exactly the cap
 # is almost certainly truncated.
 _SHOW_ROW_CAP = 10_000
+
+# Prefix of the masking policies nld creates and manages.
+MANAGED_MASKING_POLICY_PREFIX = "nld_mask_"
 
 # Types whose fractional-seconds precision INFORMATION_SCHEMA reports
 # in DATETIME_PRECISION.
@@ -279,6 +286,123 @@ class SnowflakeStructureReader(SQLConnectorStructureReader[SnowflakeConnector]):
             view_definitions=view_definitions,
             dialect="snowflake",
         )
+
+    def read_masking_policy_state(self, schema: str) -> MaskingPolicyState:
+        """Read the nld-managed masking policies of a schema and where they apply.
+
+        Two round trips at most: the policy listing, then one combined
+        read of the columns every listed policy is attached to.
+        """
+        db = self.active_database
+        if db is None:
+            return MaskingPolicyState()
+        query = self._ddl_builder.build_show_masking_policies_query(
+            database=db,
+            schema=schema,
+        )
+        result = self._connector.execute_query(query)
+        result.raise_on_error(f"Snowflake masking policy listing failed: {query}")
+        df = result.get_result_df()
+        _guard_show_row_cap(df=df, query=query)
+        policies: dict[str, LiveMaskingPolicy] = {}
+        if not df.empty:
+            for _, row in df.iterrows():
+                name = str(row["name"]).lower()
+                if not name.startswith(MANAGED_MASKING_POLICY_PREFIX):
+                    continue
+                comment = row.get("comment")
+                policies[name] = LiveMaskingPolicy(
+                    comment="" if comment is None or pd.isna(comment) else str(comment),
+                    name=name,
+                )
+        if not policies:
+            return MaskingPolicyState()
+        references_query = self._ddl_builder.build_masking_policy_references_query(
+            database=db,
+            schema=schema,
+            policy_names=sorted(policies),
+        )
+        references_result = self._connector.execute_query(references_query)
+        references_result.raise_on_error(
+            f"Snowflake masking policy references failed: {references_query}",
+        )
+        references_df = references_result.get_result_df()
+        attachments: dict[str, dict[str, str]] = {}
+        if not references_df.empty:
+            references_df.columns = [
+                str(column).lower() for column in references_df.columns
+            ]
+            for _, row in references_df.iterrows():
+                if str(row["ref_entity_domain"]).upper() != "TABLE":
+                    continue
+                if str(row["ref_database_name"]).upper() != db.upper():
+                    continue
+                if str(row["ref_schema_name"]).upper() != schema.upper():
+                    continue
+                table_columns = attachments.setdefault(
+                    str(row["ref_entity_name"]).lower(),
+                    {},
+                )
+                table_columns[str(row["ref_column_name"]).lower()] = str(
+                    row["policy_name"]
+                ).lower()
+        return MaskingPolicyState(
+            attachments=attachments,
+            policies=policies,
+        )
+
+    def read_masking_policy_body(
+        self,
+        schema: str,
+        policy_name: str,
+    ) -> str | None:
+        """Read the body of a masking policy exactly as it was written."""
+        db = self.active_database
+        if db is None:
+            return None
+        query = self._ddl_builder.build_describe_masking_policy_query(
+            database=db,
+            schema=schema,
+            policy_name=policy_name,
+        )
+        result = self._connector.execute_query(query)
+        result.raise_on_error(f"Snowflake masking policy description failed: {query}")
+        df = result.get_result_df()
+        if df.empty:
+            return None
+        df.columns = [str(column).lower() for column in df.columns]
+        return str(df.iloc[0]["body"])
+
+    def read_table_masking_policies(
+        self,
+        schema: str,
+        table_name: str,
+    ) -> dict[str, str]:
+        """Read every masking policy of a table, nld's or not.
+
+        Maps the lower-case column to ``<schema>.<policy>`` lower-case,
+        qualified with the schema the policy lives in.
+        """
+        db = self.active_database
+        if db is None:
+            return {}
+        query = self._ddl_builder.build_table_masking_policies_query(
+            database=db,
+            schema=schema,
+            table_name=table_name,
+        )
+        result = self._connector.execute_query(query)
+        result.raise_on_error(f"Snowflake table masking policies failed: {query}")
+        df = result.get_result_df()
+        if df.empty:
+            return {}
+        df.columns = [str(column).lower() for column in df.columns]
+        return {
+            str(row["ref_column_name"]).lower(): (
+                f"{str(row['policy_schema']).lower()}.{str(row['policy_name']).lower()}"
+            )
+            for _, row in df.iterrows()
+        }
 
     def _read_table_structure(
         self,

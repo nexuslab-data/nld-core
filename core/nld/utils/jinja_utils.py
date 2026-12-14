@@ -14,13 +14,16 @@ JINJA2_FILE_STANDARD_REGEX = r".*\.jinja2$"
 def get_template_from_file_path(file_path: str) -> Template:
     with open(file_path) as f:
         template_content = f.read()
-    return Template(template_content)
+    # jinja2 types Template.__new__ as returning Any: annotate to keep the type
+    template: Template = Template(template_content)
+    return template
 
 
 def render_template(template_str: str | None, *args: Any, **kwargs: Any) -> str:
     if template_str is None:
         return ""
-    return Template(template_str).render(*args, **kwargs).strip()
+    template: Template = Template(template_str)
+    return template.render(*args, **kwargs).strip()
 
 
 def render_template_with_none_return_allowed(
@@ -28,7 +31,8 @@ def render_template_with_none_return_allowed(
 ) -> str | None:
     if template_str is None:
         return None
-    render_result = Template(template_str).render(*args, **kwargs).strip()
+    template: Template = Template(template_str)
+    render_result = template.render(*args, **kwargs).strip()
     return render_result if render_result else None
 
 

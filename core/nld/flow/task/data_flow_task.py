@@ -5,6 +5,7 @@ from typing import Any, ClassVar
 
 from nld.connector.base import (
     QueryExecResultFormatter,
+    SQLDataConnector,
 )
 from nld.connector.base.query import QueryExecResult
 from nld.flow.alerting import FlowAlertingService, FlowExecutionOutcome
@@ -53,6 +54,7 @@ from nld.flow.utils import (
 from nld.parameters.execution_params_def import (
     ExecutionParameterDefinition,
 )
+from nld.structure import NamespacedStructure, StructureNamespaceMapping
 from nld.task import BaseTask
 from nld.utils.datetime_util import get_current_datetime
 from nld.utils.string_utils import split_camel_case_string
@@ -724,10 +726,96 @@ class DataFlowTask(BaseTask, abc.ABC):
             raise ValueError(
                 "A data flow definition is required to build the data quality context"
             )
+        namespaced_structure = self._resolve_target_namespaced_structure()
+        sensitive_columns = (
+            set()
+            if namespaced_structure is None
+            else {
+                name.lower()
+                for name in namespaced_structure.model.get_sensitive_field_names()
+            }
+        )
         return DataQualityContext(
             connector=connector,
             table_path=f"{target_schema}.{definition.name}",
+            sensitive_columns=sensitive_columns,
         )
+
+    def _resolve_target_namespaced_structure(self) -> NamespacedStructure | None:
+        """Look up the target structure of the flow, None without a declared one."""
+        definition = self.data_flow_definition
+        if definition is None or definition.target_structure is None:
+            return None
+        target_reference = definition.target_structure
+        namespaced_structure: NamespacedStructure = self.entity_registry.get_structure(
+            entity_key=target_reference.entity_name,
+            namespace=str(target_reference.namespace),
+        )
+        return namespaced_structure
+
+    def _resolve_sql_target_schema(
+        self,
+        target_connector: SQLDataConnector[Any],
+        target_schema: str | None,
+    ) -> str:
+        """Resolve the schema a flow writing to a SQL target loads into.
+
+        An explicit ``target_schema`` parameter wins. Otherwise the flow
+        writes where ``nld structure deploy`` creates its target structure,
+        whatever schema the connection is configured with. The connection's
+        ``schema_name``, then the BigQuery ``dataset_id``, only serve the
+        flows without a target structure or whose structure namespace has
+        no structure mapping.
+
+        Raises:
+            ValueError: if none of these sources provides a schema.
+        """
+        if target_schema is not None:
+            return target_schema
+
+        structure_schema = self._resolve_target_structure_schema()
+        if structure_schema is not None:
+            return structure_schema
+
+        credentials = target_connector.connection_wrapper.credentials
+        connector_schema: str | None = getattr(credentials, "schema_name", None)
+        if connector_schema is not None:
+            return connector_schema
+
+        # BigQuery credentials historically use ``dataset_id`` as the
+        # schema name. Fall back to it so a connection configured with
+        # only ``dataset_id`` works in SQL flows, matching what the
+        # connector and backend mixin already do.
+        dataset_id: str | None = getattr(credentials, "dataset_id", None)
+        if dataset_id is not None:
+            return dataset_id
+
+        raise ValueError(
+            f"No target_schema specified for flow '{self.name}': declare a "
+            f"'structure' mapping in nld_project.yml for the namespace of its "
+            f"target_structure, or set schema_name on the target connection."
+        )
+
+    def _resolve_target_structure_schema(self) -> str | None:
+        """Return the schema structure deploy creates the target structure in.
+
+        Deploy reads the structure mapping of the namespace the structure
+        is stored in. A reference may only lead to it, e.g. ``sales.orders``
+        finding the structure in ``sales.raw``, so the structure is looked
+        up first. None when the flow has no target structure or when its
+        namespace has no structure mapping.
+        """
+        namespaced_structure = self._resolve_target_namespaced_structure()
+        if namespaced_structure is None:
+            return None
+        mapping: StructureNamespaceMapping | None = (
+            self.context.project.structure_namespace_config.find_mapping(
+                namespace=namespaced_structure.namespace,
+            )
+        )
+        if mapping is None:
+            return None
+        return mapping.schema_name
 
     def _get_data_quality_service(self) -> FlowDataQualityService:
         """Resolve the checks and target context once, cache the service.

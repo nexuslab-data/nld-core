@@ -30,7 +30,9 @@ class SeedFlowTask(DataFlowTask):
         <entities_root>/seeds/reference/country_codes.csv
 
     CSV column names are validated against the target structure fields
-    before any rows are written.
+    before any rows are written. The table is the one structure deploy
+    creates, in the schema of the target structure's namespace mapping,
+    unless a ``target_schema`` parameter overrides it.
 
     Seed flows always reload the whole CSV file, so an ``incremental``
     config other than ``no_increment`` is rejected at initialisation.
@@ -60,7 +62,10 @@ class SeedFlowTask(DataFlowTask):
         self.data_flow_definition: DataFlowDefinition
         self._assert_no_incremental()
         self.target_connector = target_connector
-        self.target_schema = self._resolve_target_schema(target_schema)
+        self.target_schema = self._resolve_sql_target_schema(
+            target_connector=target_connector,
+            target_schema=target_schema,
+        )
 
     def run_flow(self) -> None:
         """Execute the seed flow using the configured write strategy."""
@@ -146,24 +151,6 @@ class SeedFlowTask(DataFlowTask):
         return self._build_sql_target_data_quality_context(
             connector=self.target_connector,
             target_schema=self.target_schema,
-        )
-
-    def _resolve_target_schema(self, target_schema: str | None) -> str:
-        """Resolve the target schema from parameter or connector credentials."""
-        if target_schema is not None:
-            return target_schema
-
-        connector_schema: str | None = getattr(
-            self.target_connector.connection_wrapper.credentials,
-            "schema_name",
-            None,
-        )
-        if connector_schema is not None:
-            return connector_schema
-
-        raise ValueError(
-            "No target_schema specified and the connector credentials "
-            "do not provide a schema_name."
         )
 
     def _resolve_required_target_structure(self) -> Structure:

@@ -94,3 +94,16 @@ class UnavailableConnectionProfileException(NldRuntimeException):
             f"'{connection_name}' is not available"
         )
         super().__init__(self.message)
+
+
+class UnsafeEnvironmentVariableNameException(NldRuntimeException):
+    CODE = 30203
+    MESSAGE = "Unsafe environment variable name exception"
+
+    def __init__(self, env_var_name: str) -> None:
+        self.message = (
+            f"{env_var_name!r} is not a valid environment variable name. "
+            "Rename the connection or the parameter so that it only contains "
+            "letters, digits, '_' and '-'."
+        )
+        super().__init__(self.message)

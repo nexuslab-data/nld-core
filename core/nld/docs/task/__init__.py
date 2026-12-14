@@ -1,6 +1,7 @@
 from .docs_tasks import (
     DocsBuildTask,
     DocsCatalogBuildTask,
+    DocsCatalogServeTask,
     DocsCheckTask,
     DocsDeployTask,
     DocsServeTask,
@@ -10,6 +11,7 @@ from .docs_tasks import (
 __all__ = [
     "DocsBuildTask",
     "DocsCatalogBuildTask",
+    "DocsCatalogServeTask",
     "DocsCheckTask",
     "DocsDeployTask",
     "DocsServeTask",

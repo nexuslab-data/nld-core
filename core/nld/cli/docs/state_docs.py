@@ -24,6 +24,8 @@ def state(ctx: click.Context, /, **kwargs: Any) -> None:
 )
 @params_docs.target_folder
 @params_docs.environment
+@params_docs.profile_name
+@params_docs.history_runs
 @params_docs.base_url
 @params_docs.state_url
 @params_docs.state_source

@@ -188,6 +188,8 @@ class S3ExecutionPydanticBackendStateManager(S3ExecutionBackendStateManagerBase)
             previous_layer_last_updated_at=row.get("previous_layer_last_updated_at"),
             source_extracted_at=row.get("source_extracted_at"),
             source_last_updated_at=row.get("source_last_updated_at"),
+            period_key=row.get("period_key"),
+            scheduled_at=row.get("scheduled_at"),
             steps=steps,
         )
 

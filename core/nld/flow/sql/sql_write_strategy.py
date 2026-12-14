@@ -1,8 +1,6 @@
 import abc
 from typing import Any
 
-from sqlglot import exp
-
 from nld.connector.base.connector import SQLDataConnector
 from nld.connector.base.query import QueryExecResult
 from nld.flow.definition.write_strategy_options import WriteStrategyOptions
@@ -12,6 +10,7 @@ from nld.structure import Structure
 from nld.structure.field.field_characterisation_definition import (
     FieldCharacterisationDefinitionNames,
 )
+from nld.utils.sqlglot.utils import SqlExpr
 
 
 class SQLWriteStrategy(abc.ABC):
@@ -52,7 +51,7 @@ class SQLWriteStrategy(abc.ABC):
         table_path: str,
         sql_query: str,
         target_structure: Structure | None = None,
-        target_scope_condition: exp.Expression | None = None,
+        target_scope_condition: SqlExpr | None = None,
     ) -> list[QueryExecResult]:
         """Execute the write strategy and return a list of query execution results.
 
@@ -139,7 +138,7 @@ class OverwriteStrategy(SQLWriteStrategy):
         table_path: str,
         sql_query: str,
         target_structure: Structure | None = None,
-        target_scope_condition: exp.Expression | None = None,
+        target_scope_condition: SqlExpr | None = None,
     ) -> list[QueryExecResult]:
         results: list[QueryExecResult] = []
 
@@ -180,7 +179,7 @@ class ReplaceOverwriteStrategy(OverwriteStrategy):
         table_path: str,
         sql_query: str,
         target_structure: Structure | None = None,
-        target_scope_condition: exp.Expression | None = None,
+        target_scope_condition: SqlExpr | None = None,
     ) -> list[QueryExecResult]:
         if target_structure is None:
             raise ValueError("target_structure is required for this strategy")
@@ -217,7 +216,7 @@ class ViewStrategy(SQLWriteStrategy):
         table_path: str,
         sql_query: str,
         target_structure: Structure | None = None,
-        target_scope_condition: exp.Expression | None = None,
+        target_scope_condition: SqlExpr | None = None,
     ) -> list[QueryExecResult]:
         results: list[QueryExecResult] = []
 
@@ -251,7 +250,7 @@ class InsertStrategy(SQLWriteStrategy):
         table_path: str,
         sql_query: str,
         target_structure: Structure | None = None,
-        target_scope_condition: exp.Expression | None = None,
+        target_scope_condition: SqlExpr | None = None,
     ) -> list[QueryExecResult]:
         results: list[QueryExecResult] = []
 
@@ -297,7 +296,7 @@ class UpsertStrategy(SQLWriteStrategy):
         table_path: str,
         sql_query: str,
         target_structure: Structure | None = None,
-        target_scope_condition: exp.Expression | None = None,
+        target_scope_condition: SqlExpr | None = None,
     ) -> list[QueryExecResult]:
         results: list[QueryExecResult] = []
 
@@ -345,7 +344,7 @@ class DeleteInsertStrategy(SQLWriteStrategy):
         table_path: str,
         sql_query: str,
         target_structure: Structure | None = None,
-        target_scope_condition: exp.Expression | None = None,
+        target_scope_condition: SqlExpr | None = None,
     ) -> list[QueryExecResult]:
         results: list[QueryExecResult] = []
 
@@ -397,7 +396,7 @@ class DeleteInsertScopedStrategy(SQLWriteStrategy):
         table_path: str,
         sql_query: str,
         target_structure: Structure | None = None,
-        target_scope_condition: exp.Expression | None = None,
+        target_scope_condition: SqlExpr | None = None,
     ) -> list[QueryExecResult]:
         if target_scope_condition is None:
             raise ValueError(
@@ -455,7 +454,7 @@ class UpsertLogicalDeleteStrategy(SQLWriteStrategy):
         table_path: str,
         sql_query: str,
         target_structure: Structure | None = None,
-        target_scope_condition: exp.Expression | None = None,
+        target_scope_condition: SqlExpr | None = None,
     ) -> list[QueryExecResult]:
         results: list[QueryExecResult] = []
 

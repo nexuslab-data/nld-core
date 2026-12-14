@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 
+from nld.exceptions import NldRuntimeException, NotImplementedMethodException
 from nld.pydantic.base_model import NldBaseModel
 from nld.structure.deploy.structure_diff import FieldDiff, StructureDiff
 from nld.structure.field.field import Field
@@ -110,9 +111,137 @@ class BaseStructureDiffDDLStatementBuilder(ABC):
         self,
         structure: Structure,
         schema_name: str,
+        masking_policies: dict[str, str] | None = None,
     ) -> list[DDLStatement]:
-        """Generate CREATE TABLE statements for a new structure."""
+        """Generate CREATE TABLE statements for a new structure.
+
+        ``masking_policies`` maps a column name to the policy protecting
+        it, inlined in the CREATE so the table is never readable unmasked.
+        Engines without masking policy support refuse a non-empty map.
+        """
         raise NotImplementedError
+
+    def _refuse_masking_policies(
+        self,
+        masking_policies: dict[str, str] | None,
+    ) -> None:
+        """Refuse masking policies on an engine that cannot attach them."""
+        if masking_policies:
+            raise NldRuntimeException(
+                f"The {self.dialect} engine cannot attach masking policies "
+                f"to columns: {sorted(masking_policies)}"
+            )
+
+    def get_masking_policy_type_family(self, data_type: str) -> str | None:
+        """Return the type family a masking policy covers, None if unsupported."""
+        raise NotImplementedMethodException(
+            self.__class__,
+            "get_masking_policy_type_family",
+        )
+
+    def build_masking_policy_name(
+        self,
+        policy_name: str,
+        type_family: str,
+    ) -> str:
+        """Return the physical name of the policy for a type family."""
+        raise NotImplementedMethodException(
+            self.__class__,
+            "build_masking_policy_name",
+        )
+
+    def build_masking_policy_body(
+        self,
+        type_family: str,
+        unmasked_roles: list[str],
+    ) -> str:
+        """Return the policy body masking the values for every other role."""
+        raise NotImplementedMethodException(
+            self.__class__,
+            "build_masking_policy_body",
+        )
+
+    def build_create_masking_policy_statement(
+        self,
+        schema_name: str,
+        policy_name: str,
+        type_family: str,
+        body: str,
+        comment: str,
+    ) -> DDLStatement:
+        """Generate the statement creating a masking policy if it is absent."""
+        raise NotImplementedMethodException(
+            self.__class__,
+            "build_create_masking_policy_statement",
+        )
+
+    def build_alter_masking_policy_body_statement(
+        self,
+        schema_name: str,
+        policy_name: str,
+        body: str,
+    ) -> DDLStatement:
+        """Generate the statement replacing the body of an existing policy."""
+        raise NotImplementedMethodException(
+            self.__class__,
+            "build_alter_masking_policy_body_statement",
+        )
+
+    def build_masking_policy_alter_statements(
+        self,
+        diff: StructureDiff,
+        schema_name: str,
+    ) -> list[DDLStatement]:
+        """Detach every changed policy first, then attach the new ones.
+
+        Snowflake refuses to attach a policy to a column that already has
+        another one, and SET and UNSET cannot share a statement.
+        """
+        unsets = [
+            self.build_unset_masking_policy_statement(
+                schema_name=schema_name,
+                table_name=diff.structure_name,
+                column_name=masking_diff.field_name,
+            )
+            for masking_diff in diff.masking_policy_diffs
+            if masking_diff.policy_from is not None
+        ]
+        sets = [
+            self.build_set_masking_policy_statement(
+                schema_name=schema_name,
+                table_name=diff.structure_name,
+                column_name=masking_diff.field_name,
+                policy_name=masking_diff.policy_to,
+            )
+            for masking_diff in diff.masking_policy_diffs
+            if masking_diff.policy_to is not None
+        ]
+        return [*unsets, *sets]
+
+    def build_set_masking_policy_statement(
+        self,
+        schema_name: str,
+        table_name: str,
+        column_name: str,
+        policy_name: str,
+    ) -> DDLStatement:
+        """Generate the statement attaching a policy to a column."""
+        raise NotImplementedMethodException(
+            self.__class__,
+            "build_set_masking_policy_statement",
+        )
+
+    def build_unset_masking_policy_statement(
+        self,
+        schema_name: str,
+        table_name: str,
+        column_name: str,
+    ) -> DDLStatement:
+        """Generate the statement detaching the policy of a column."""
+        raise NotImplementedMethodException(
+            self.__class__,
+            "build_unset_masking_policy_statement",
+        )
 
     @abstractmethod
     def build_alter_statements(
@@ -366,12 +495,14 @@ class BaseStructureDiffDDLStatementBuilder(ABC):
         diff: StructureDiff,
         structure: Structure,
         schema_name: str,
+        masking_policies: dict[str, str] | None = None,
     ) -> list[DDLStatement]:
         """Dispatch to create or alter based on whether the table exists."""
         if diff.is_new_table():
             return self.build_create_table_statements(
                 structure=structure,
                 schema_name=schema_name,
+                masking_policies=masking_policies,
             )
         return self.build_alter_statements(
             diff=diff,

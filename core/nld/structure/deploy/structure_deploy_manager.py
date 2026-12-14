@@ -13,11 +13,17 @@ from nld.deploy.change_file_models import (
     RenameFieldDirective,
     RenameStructureDirective,
     backfill_default_outcome_key,
+    rename_field_outcome_key,
     rename_structure_outcome_key,
 )
 from nld.exceptions import NldRuntimeException
+from nld.governance.masking import MaskingPolicyResolver
 from nld.pydantic.base_model import NldBaseModel
 from nld.structure.deploy.deploy_snapshot import DeploySnapshot
+from nld.structure.deploy.masking_policy_plan import (
+    MaskingPolicyPlan,
+    MaskingPolicyPlanner,
+)
 from nld.structure.deploy.metadata_recorder import MetadataRecorder
 from nld.structure.deploy.rebuild_strategy_builder import RebuildStrategyBuilder
 from nld.structure.deploy.rename_resolver import (
@@ -123,6 +129,7 @@ class StructureDeployManager:
         variables: dict[str, str] | None = None,
         snapshot: DeploySnapshot | None = None,
         backup_suffix: str | None = None,
+        masking_policy_resolver: MaskingPolicyResolver | None = None,
     ) -> None:
         self._backup_suffix = backup_suffix or mint_backup_suffix()
         self._connector = structure_connector
@@ -158,6 +165,13 @@ class StructureDeployManager:
             deploy_schema=deploy_schema,
             metadata_manager=self._metadata_manager,
             metadata_schema=metadata_schema,
+        )
+        self._masking_policy_planner = MaskingPolicyPlanner(
+            connector=structure_connector,
+            ddl_statement_builder=self._ddl_statement_builder,
+            deploy_schema=deploy_schema,
+            resolver=masking_policy_resolver,
+            snapshot=self._snapshot,
         )
         self._rename_resolver = RenameResolver(
             snapshot=self._snapshot,
@@ -213,19 +227,25 @@ class StructureDeployManager:
 
         A pending ``backfill_default`` targeting a VIEW is a hard
         error, checked here so it fails loudly at preview time too —
-        a view has no physical column to fill.
+        a view has no physical column to fill. So is a REBUILD of a
+        table that objects nld cannot recreate are bound to.
         """
         self._validate_backfill_defaults_target_table(
             structure=structure,
             pending_backfill_defaults=pending_backfill_defaults or [],
         )
         pending_claiming_renames = pending_claiming_renames or []
+        masking_plan = self._plan_masking(
+            structure=structure,
+            namespace=namespace,
+        )
         if not allow_drift and namespace is not None and not pending_claiming_renames:
             self._check_drift(
                 structure=structure,
                 namespace=namespace,
                 pending_field_renames=pending_field_renames or [],
                 pending_structure_renames=pending_structure_renames or [],
+                masking_plan=masking_plan,
             )
         table_resolution = self._resolve_structure_renames(
             structure=structure,
@@ -241,9 +261,24 @@ class StructureDeployManager:
             current=table_resolution.current,
             pending_field_renames=pending_field_renames or [],
         )
+        live_masking_policies = self._read_live_masking_policies(
+            table_name=self._live_table_name(
+                structure=structure,
+                pending_structure_renames=pending_structure_renames or [],
+                rename_outcomes=table_resolution.outcomes,
+            ),
+            masking_plan=masking_plan,
+            has_live_table=field_resolution.current is not None,
+            pending_field_renames=pending_field_renames or [],
+            field_outcomes=field_resolution.outcomes,
+        )
         diff = self._diff_computer.compute(
             desired=structure,
             current=field_resolution.current,
+            desired_masking_policies=(
+                masking_plan.field_policies if masking_plan is not None else None
+            ),
+            current_masking_policies=live_masking_policies,
         )
         # An order mismatch (a genuine reorder, or a new field that is
         # declared before an existing one on engines without a
@@ -280,11 +315,29 @@ class StructureDeployManager:
             deploy_statements = self._build_rebuild_backup_statements(
                 structure=structure,
                 current=field_resolution.current,
+                masking_policies=(
+                    masking_plan.field_policies if masking_plan is not None else None
+                ),
             )
         else:
             deploy_statements = self._generate_statements(
                 diff=diff,
                 structure=structure,
+                masking_policies=(
+                    masking_plan.field_policies if masking_plan is not None else None
+                ),
+            )
+        if masking_plan is not None and field_resolution.current is not None:
+            self._refuse_unsafe_masking_change(
+                structure=structure,
+                masking_plan=masking_plan,
+                diff=diff,
+                rebuild_required=rebuild_required,
+                live_masking_policies=live_masking_policies,
+                pending_structure_renames=pending_structure_renames or [],
+                pending_field_renames=pending_field_renames or [],
+                table_outcomes=table_resolution.outcomes,
+                field_outcomes=field_resolution.outcomes,
             )
 
         dependent_views: list[str] = []
@@ -309,8 +362,17 @@ class StructureDeployManager:
                 for view_name in dependent_views
             ]
 
+        if rebuild_required:
+            self._refuse_bound_dependents(
+                structure=structure,
+                dependent_views=dependent_views,
+                pending_structure_renames=pending_structure_renames or [],
+                rename_outcomes=table_resolution.outcomes,
+            )
+
         statements = (
-            view_drop_statements
+            (masking_plan.policy_statements if masking_plan is not None else [])
+            + view_drop_statements
             + table_resolution.statements
             + field_resolution.statements
             + deploy_statements
@@ -400,10 +462,17 @@ class StructureDeployManager:
                 namespaced_structure=namespaced_structure,
             )
 
+        masking_plan = self._plan_masking(
+            structure=structure,
+            namespace=namespace,
+        )
         schema_snapshot = StructureSchemaSnapshot.from_structure(
             structure=structure,
             namespace=namespace,
             capabilities=self._capabilities,
+            masking_policies=(
+                masking_plan.field_policies if masking_plan is not None else None
+            ),
         )
         new_schema_hash = compute_structure_schema_hash(
             schema_snapshot=schema_snapshot,
@@ -453,6 +522,7 @@ class StructureDeployManager:
             and adopt_found_live_state
             and schema_hash_unchanged
             and structure_hash_unchanged
+            and not (masking_plan is not None and masking_plan.policy_statements)
         ):
             if not allow_drift and not adopt:
                 self._check_drift(
@@ -460,6 +530,7 @@ class StructureDeployManager:
                     namespace=namespace,
                     pending_field_renames=pending_field_renames,
                     pending_structure_renames=pending_structure_renames,
+                    masking_plan=masking_plan,
                 )
             empty_diff = StructureDiff(
                 structure_name=structure.name,
@@ -509,17 +580,28 @@ class StructureDeployManager:
             )
 
         ddl_applied = False
+        rebuilds_in_transaction = (
+            change_set.rebuild_required and self._capabilities.rebuild_in_transaction
+        )
         self.execute_pre_deployment_hooks(structure=structure)
         if has_schema_changes and statements:
-            self._execute_statements(statements=statements)
+            if rebuilds_in_transaction:
+                self._rebuild_in_transaction(
+                    structure=structure,
+                    statements=statements,
+                )
+            else:
+                self._execute_statements(statements=statements)
             ddl_applied = True
             self._update_current_structure_cache_after_ddl(
                 structure=structure,
                 pending_structure_renames=pending_structure_renames,
                 rename_outcomes=change_set.rename_outcomes,
+                masking_plan=masking_plan,
             )
 
-        self.execute_post_deployment_hooks(structure=structure)
+        if not rebuilds_in_transaction:
+            self.execute_post_deployment_hooks(structure=structure)
 
         backfill_outcomes = self._apply_backfill_defaults(
             structure=structure,
@@ -550,6 +632,7 @@ class StructureDeployManager:
         structure: Structure,
         pending_structure_renames: list[RenameStructureDirective],
         rename_outcomes: dict[str, str],
+        masking_plan: MaskingPolicyPlan | None = None,
     ) -> None:
         """Keep the current-structure cache accurate after this structure's DDL.
 
@@ -565,7 +648,32 @@ class StructureDeployManager:
             if rename_outcomes.get(outcome_key) == "renamed":
                 old_table_name = directive.from_name.split(".")[-1]
                 self._snapshot.forget_live_object(table_name=old_table_name)
+                if masking_plan is not None:
+                    self._snapshot.forget_table_masking_policies(
+                        table_name=old_table_name,
+                    )
         self._snapshot.set_live_structure(structure=structure)
+        if masking_plan is not None:
+            self._write_masking_through(
+                structure=structure,
+                masking_plan=masking_plan,
+            )
+
+    def _write_masking_through(
+        self,
+        structure: Structure,
+        masking_plan: MaskingPolicyPlan,
+    ) -> None:
+        """Make the policies and attachments just applied visible to the run."""
+        for policy in masking_plan.policies:
+            self._snapshot.set_masking_policy(
+                policy=policy,
+                body=masking_plan.policy_bodies[policy.name],
+            )
+        self._snapshot.set_table_masking_policies(
+            table_name=structure.name,
+            policies=masking_plan.field_policies,
+        )
 
     def _refuse_while_name_is_claimed(
         self,
@@ -654,6 +762,7 @@ class StructureDeployManager:
         namespace: str,
         pending_field_renames: list[RenameFieldDirective],
         pending_structure_renames: list[RenameStructureDirective],
+        masking_plan: MaskingPolicyPlan | None = None,
     ) -> None:
         """Refuse the deploy when the live schema drifted unexpectedly.
 
@@ -681,6 +790,11 @@ class StructureDeployManager:
                 structure=actual,
                 namespace=namespace,
                 capabilities=self._capabilities,
+                masking_policies=(
+                    self._snapshot.table_masking_policies(table_name=structure.name)
+                    if masking_plan is not None
+                    else None
+                ),
             )
             if actual is not None
             else None
@@ -707,6 +821,9 @@ class StructureDeployManager:
                 structure=structure,
                 namespace=namespace,
                 capabilities=self._capabilities,
+                masking_policies=(
+                    masking_plan.field_policies if masking_plan is not None else None
+                ),
             ),
             expected_extra_field_names=expected_extra_field_names,
             capabilities=self._capabilities,
@@ -747,6 +864,12 @@ class StructureDeployManager:
             structure=actual,
             namespace=namespace,
             capabilities=self._capabilities,
+            masking_policies=(
+                self._snapshot.table_masking_policies(table_name=structure.name)
+                if self._plan_masking(structure=structure, namespace=namespace)
+                is not None
+                else None
+            ),
         )
         actual_schema_hash = compute_structure_schema_hash(
             schema_snapshot=actual_snapshot,
@@ -794,20 +917,35 @@ class StructureDeployManager:
         self,
         structure: Structure,
         current: Structure,
+        masking_policies: dict[str, str] | None = None,
     ) -> list[DDLStatement]:
         """Build the backup-create-reinsert statements of the REBUILD strategy."""
         return self._rebuild_strategy_builder.build_backup_statements(
             structure=structure,
             current=current,
+            masking_policies=masking_policies,
         )
 
     def compute_rebuild_statements(
         self,
         structure: Structure,
+        namespace: str,
     ) -> list[DDLStatement]:
-        """Compute the drop-and-recreate statements of the rebuild mode."""
-        return self._rebuild_strategy_builder.build_drop_and_recreate_statements(
+        """Compute the drop-and-recreate statements of the rebuild mode.
+
+        The masking policies lead, and the new table carries them inline.
+        """
+        masking_plan = self._plan_masking(
             structure=structure,
+            namespace=namespace,
+        )
+        return (
+            masking_plan.policy_statements if masking_plan is not None else []
+        ) + self._rebuild_strategy_builder.build_drop_and_recreate_statements(
+            structure=structure,
+            masking_policies=(
+                masking_plan.field_policies if masking_plan is not None else None
+            ),
         )
 
     def _deploy_rebuild(
@@ -823,16 +961,31 @@ class StructureDeployManager:
         namespace = namespaced_structure.namespace
         structure = namespaced_structure.model
 
-        statements = self.compute_rebuild_statements(structure=structure)
+        masking_plan = self._plan_masking(
+            structure=structure,
+            namespace=namespace,
+        )
+        statements = self.compute_rebuild_statements(
+            structure=structure,
+            namespace=namespace,
+        )
         self.execute_pre_deployment_hooks(structure=structure)
         self._execute_statements(statements=statements)
         self._snapshot.set_live_structure(structure=structure)
+        if masking_plan is not None:
+            self._write_masking_through(
+                structure=structure,
+                masking_plan=masking_plan,
+            )
         self.execute_post_deployment_hooks(structure=structure)
 
         schema_snapshot = StructureSchemaSnapshot.from_structure(
             structure=structure,
             namespace=namespace,
             capabilities=self._capabilities,
+            masking_policies=(
+                masking_plan.field_policies if masking_plan is not None else None
+            ),
         )
         rebuild_diff = StructureDiff(
             structure_name=structure.name,
@@ -856,6 +1009,142 @@ class StructureDeployManager:
             statements=statements,
         )
 
+    def get_unmasked_sensitive_fields(
+        self,
+        structure: Structure,
+        namespace: str,
+    ) -> list[str]:
+        """List the sensitive fields the warehouse will leave unmasked.
+
+        Each entry reads ``"<field> (<reason>)"``.
+        """
+        return self._masking_policy_planner.get_unmasked_sensitive_fields(
+            structure=structure,
+            namespace=namespace,
+        )
+
+    def _plan_masking(
+        self,
+        structure: Structure,
+        namespace: str | None,
+    ) -> MaskingPolicyPlan | None:
+        """Plan the warehouse masking of a structure, None when it has none."""
+        recorded_masking = False
+        if (
+            namespace is not None
+            and self._metadata_manager is not None
+            and self._metadata_schema is not None
+            and self._capabilities.masking_policies
+        ):
+            previous_row = self._get_state_row(
+                namespace=namespace,
+                structure_name=structure.name,
+            )
+            recorded_masking = (
+                previous_row is not None
+                and '"masking_policy"' in previous_row.structure_schema_snapshot
+            )
+        return self._masking_policy_planner.plan(
+            structure=structure,
+            namespace=namespace,
+            recorded_masking=recorded_masking,
+        )
+
+    @staticmethod
+    def _live_table_name(
+        structure: Structure,
+        pending_structure_renames: list[RenameStructureDirective],
+        rename_outcomes: dict[str, str],
+    ) -> str:
+        """Return the physical name the live table has before this run's renames."""
+        live_table_name = structure.name
+        for directive in pending_structure_renames:
+            outcome_key = rename_structure_outcome_key(directive=directive)
+            if rename_outcomes.get(outcome_key) == "renamed":
+                live_table_name = directive.from_name.split(".")[-1]
+        return live_table_name
+
+    @staticmethod
+    def _field_rename_map(
+        pending_field_renames: list[RenameFieldDirective],
+        field_outcomes: dict[str, str],
+    ) -> dict[str, str]:
+        """Map the lower-case old name to the new one of each applied field rename."""
+        return {
+            directive.from_name.lower(): directive.to.lower()
+            for directive in pending_field_renames
+            if field_outcomes.get(
+                rename_field_outcome_key(directive=directive),
+                "",
+            ).startswith("renamed")
+        }
+
+    def _read_live_masking_policies(
+        self,
+        table_name: str,
+        masking_plan: MaskingPolicyPlan | None,
+        has_live_table: bool,
+        pending_field_renames: list[RenameFieldDirective],
+        field_outcomes: dict[str, str],
+    ) -> dict[str, str] | None:
+        """Read the nld policy of each live column, as if the renames were applied."""
+        if masking_plan is None or not has_live_table:
+            return None
+        live_policies = self._snapshot.table_masking_policies(
+            table_name=table_name,
+        )
+        for old_name, new_name in self._field_rename_map(
+            pending_field_renames=pending_field_renames,
+            field_outcomes=field_outcomes,
+        ).items():
+            live_policies.pop(new_name, None)
+            if old_name in live_policies:
+                live_policies[new_name] = live_policies.pop(old_name)
+        return live_policies
+
+    def _refuse_unsafe_masking_change(
+        self,
+        structure: Structure,
+        masking_plan: MaskingPolicyPlan,
+        diff: StructureDiff,
+        rebuild_required: bool,
+        live_masking_policies: dict[str, str] | None,
+        pending_structure_renames: list[RenameStructureDirective],
+        pending_field_renames: list[RenameFieldDirective],
+        table_outcomes: dict[str, str],
+        field_outcomes: dict[str, str],
+    ) -> None:
+        """Refuse a masking change that would expose or corrupt data.
+
+        A sensitive column holding a policy nld does not manage is never
+        taken over, and a REBUILD never copies through a live policy that
+        hides the rows from the connection role.
+        """
+        attaches = rebuild_required or any(
+            masking_diff.policy_to is not None
+            for masking_diff in diff.masking_policy_diffs
+        )
+        if attaches and masking_plan.field_policies:
+            self._masking_policy_planner.check_no_foreign_policy(
+                structure=structure,
+                table_name=self._live_table_name(
+                    structure=structure,
+                    pending_structure_renames=pending_structure_renames,
+                    rename_outcomes=table_outcomes,
+                ),
+                sensitive_columns=set(masking_plan.field_policies),
+                column_renames=self._field_rename_map(
+                    pending_field_renames=pending_field_renames,
+                    field_outcomes=field_outcomes,
+                ),
+            )
+        if rebuild_required:
+            self._masking_policy_planner.check_rebuild_copy(
+                structure=structure,
+                live_policies=live_masking_policies or {},
+                desired_policies=masking_plan.field_policies,
+            )
+
     @staticmethod
     def _change_requires_dependent_view_handling(
         diff: StructureDiff,
@@ -872,6 +1161,38 @@ class StructureDeployManager:
             field_diff.action in (DiffAction.DROP, DiffAction.MODIFY)
             for field_diff in diff.field_diffs
         )
+
+    def _refuse_bound_dependents(
+        self,
+        structure: Structure,
+        dependent_views: list[str],
+        pending_structure_renames: list[RenameStructureDirective],
+        rename_outcomes: dict[str, str],
+    ) -> None:
+        """Refuse a REBUILD that would leave objects on the archived table.
+
+        They would keep reading the rows of the day of the REBUILD, with
+        no error: a policy that looks up entitlements in the table would
+        never see one being revoked. The views the deploy drops are the
+        only dependents it can recreate.
+        """
+        live_table_name = self._live_table_name(
+            structure=structure,
+            pending_structure_renames=pending_structure_renames,
+            rename_outcomes=rename_outcomes,
+        )
+
+        bound_dependents = self._reader.get_bound_dependents(
+            schema=self._deploy_schema,
+            object_names=[live_table_name, *dependent_views],
+        )
+        if bound_dependents:
+            raise NldRuntimeException(
+                f"Changing structure '{structure.name}' requires rebuilding its "
+                f"table, but [{', '.join(bound_dependents)}] would keep using "
+                "the archived copy. Drop them before the deploy and create them "
+                "again after it. Nothing was changed.",
+            )
 
     def find_dependent_views(
         self,
@@ -956,12 +1277,14 @@ class StructureDeployManager:
         self,
         diff: StructureDiff,
         structure: Structure,
+        masking_policies: dict[str, str] | None = None,
     ) -> list[DDLStatement]:
         """Generate DDL statements from a diff."""
         return self._ddl_statement_builder.build_ddl_statements(
             diff=diff,
             structure=structure,
             schema_name=self._deploy_schema,
+            masking_policies=masking_policies,
         )
 
     def _build_hook_template_variables(
@@ -1019,6 +1342,56 @@ class StructureDeployManager:
             result = self._connector.execute_query(sql)
             _raise_on_error_result(result=result, sql=sql)
         self._connector.commit()
+
+    def _rebuild_in_transaction(
+        self,
+        structure: Structure,
+        statements: list[DDLStatement],
+    ) -> None:
+        """Run a REBUILD and its post hooks as one transaction.
+
+        Grants and policies stay on the archived table and only the post
+        hooks put them on the rebuilt one. Committing in between would
+        serve the new table without them, for good when a constraint or
+        a hook fails.
+        """
+        with self._connector.transaction():
+            self._execute_statements(statements=statements)
+            self.execute_post_deployment_hooks(structure=structure)
+            self._refuse_lost_row_security(structure=structure)
+
+    def _refuse_lost_row_security(
+        self,
+        structure: Structure,
+    ) -> None:
+        """Refuse a REBUILD that drops row security the live table had.
+
+        Row security created outside nld is not in the asset, so the
+        rebuilt table would show every row to whoever can read it.
+        """
+        archived_row_security = self._reader.get_row_security(
+            schema=self._deploy_schema,
+            object_name=self._rebuild_strategy_builder.build_backup_table_name(
+                table_name=structure.name,
+            ),
+        )
+        rebuilt_row_security = self._reader.get_row_security(
+            schema=self._deploy_schema,
+            object_name=structure.name,
+        )
+        lost_row_security = [
+            element
+            for element in archived_row_security
+            if element not in rebuilt_row_security
+        ]
+        if lost_row_security:
+            raise NldRuntimeException(
+                f"Changing structure '{structure.name}' requires rebuilding its "
+                f"table, which would lose its [{', '.join(lost_row_security)}]. "
+                "Declare it in the structure's post_deployment_sql_hook, or "
+                "remove it from the live table if it is no longer needed. The "
+                "table was not changed.",
+            )
 
     def _execute_statements(
         self,

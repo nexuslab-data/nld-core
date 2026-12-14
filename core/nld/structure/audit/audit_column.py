@@ -81,3 +81,9 @@ class AuditColumn(NldNamedBaseModel):
         default=None,
         description="Free-text remarks about the column",
     )
+    sensitive: bool = Field(
+        default=False,
+        description=(
+            "Whether the column is characterised sensitive: its values are masked"
+        ),
+    )

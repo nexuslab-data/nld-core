@@ -405,6 +405,11 @@ class SQLiteSQLConnector(SQLDataConnector[SQLiteConnectionWrapper]):
     def _rollback_transaction(self) -> None:
         self.connection.execute("ROLLBACK")
 
+    def set_session_read_only(self) -> bool:
+        """Let SQLite itself refuse any write of this connection."""
+        self.connection.execute("PRAGMA query_only = ON")
+        return True
+
     # DDL operations
 
     @staticmethod

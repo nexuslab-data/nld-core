@@ -102,6 +102,10 @@ class SnowflakeConnector(SQLDataConnector[SnowflakeConnectionWrapper]):
 
         return SNOWFLAKE_CONNECTOR_DEFINITION
 
+    def get_configured_role(self) -> str | None:
+        """Return the role configured on the connection, None when unset."""
+        return self.connection_wrapper.credentials.role
+
     def get_deploy_capabilities(self) -> ConnectorDeployCapabilities:
         """Return the declared Snowflake structure deployment capabilities."""
         from nld.connector.snowflake.service import (
@@ -193,7 +197,7 @@ class SnowflakeConnector(SQLDataConnector[SnowflakeConnectionWrapper]):
 
             if expected_output == QueryOutputType.DATASET:
                 output_structure = SnowflakeUtil.get_structure_from_result_metadata(
-                    cur.description
+                    cur.description or []
                 )
             elif expected_output == QueryOutputType.ROW_COUNT:
                 row_count = (
@@ -524,6 +528,23 @@ class SnowflakeConnector(SQLDataConnector[SnowflakeConnectionWrapper]):
         )
         return any(
             record["name"] == table_name.upper()
+            for record in query_exec_result.get_result_records()
+        )
+
+    def does_schema_exist(self, schema: str, **kwargs: Any) -> bool:
+        # SHOW SCHEMAS reads the metadata store like SHOW OBJECTS, and
+        # answers several times faster than the INFORMATION_SCHEMA
+        # SCHEMATA view. LIKE treats "_" as a single-char wildcard, so
+        # the rows are re-filtered on the exact name.
+        pattern = schema.upper().replace("'", "''")
+        query = f"SHOW SCHEMAS LIKE '{pattern}' IN DATABASE"
+        query_exec_result = self.execute_query(query)
+        # A failed listing must raise, never report "does not exist".
+        query_exec_result.raise_on_error(
+            f"Snowflake schema-existence check failed: {query}",
+        )
+        return any(
+            record["name"] == schema.upper()
             for record in query_exec_result.get_result_records()
         )
 

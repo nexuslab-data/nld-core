@@ -149,6 +149,22 @@ class NldBaseModelBigQueryManager(NldBaseModelManager):
         """
         return _resolve_bq_field_types(model_class)
 
+    def _execute_write(
+        self,
+        query: str,
+        statement: str,
+        model: NldBaseModel,
+        table_ref: str,
+    ) -> None:
+        """Run a metadata write and raise when BigQuery rejected it."""
+        result = self.connector.execute_query(query)
+        # The connector reports a failed job as an ERROR result. The
+        # deploy lock, the applied change log and the incremental state
+        # take a returned write as stored, so it must raise here.
+        result.raise_on_error(
+            f"BigQuery {statement} of {model.__class__.__name__} in {table_ref} failed",
+        )
+
     def insert_model(
         self,
         model: NldBaseModel,
@@ -178,7 +194,12 @@ class NldBaseModelBigQueryManager(NldBaseModelManager):
         vals = ", ".join(value_strings)
 
         insert_query = f"INSERT INTO {table_ref} ({cols}) VALUES ({vals})"
-        self.connector.execute_query(insert_query)
+        self._execute_write(
+            query=insert_query,
+            statement="INSERT",
+            model=model,
+            table_ref=table_ref,
+        )
 
     def update_model(
         self,
@@ -233,7 +254,12 @@ class NldBaseModelBigQueryManager(NldBaseModelManager):
 
         table_ref = _bq_table_ref(schema_name, table_name)
         update_query = f"UPDATE {table_ref} SET {set_clause} WHERE {where_clause}"
-        self.connector.execute_query(update_query)
+        self._execute_write(
+            query=update_query,
+            statement="UPDATE",
+            model=model,
+            table_ref=table_ref,
+        )
 
     def upsert_model(
         self,
@@ -337,7 +363,12 @@ class NldBaseModelBigQueryManager(NldBaseModelManager):
             f"); "
             f"COMMIT TRANSACTION;"
         )
-        self.connector.execute_query(upsert_script)
+        self._execute_write(
+            query=upsert_script,
+            statement="upsert",
+            model=model,
+            table_ref=table_ref,
+        )
 
     def read_model(
         self,
@@ -408,7 +439,36 @@ class NldBaseModelBigQueryManager(NldBaseModelManager):
         if limit is not None:
             query_str += f" LIMIT {literal_value(limit, dialect=BIGQUERY_DIALECT)}"
 
-        result = self.connector.execute_query(query_str)
+        return self.read_models_from_query(
+            model_class=model_class,
+            query=query_str,
+        )
+
+    def get_table_reference(
+        self,
+        schema_name: str,
+        table_name: str,
+    ) -> str:
+        """Render a backtick-quoted BigQuery table reference."""
+        return _bq_table_ref(
+            schema_name,
+            table_name,
+        )
+
+    def render_sql_literal(
+        self,
+        value: Any,
+    ) -> str:
+        """Render a BigQuery literal, prepared the way it is stored."""
+        return self._to_sql_literal(value)
+
+    def read_models_from_query(
+        self,
+        model_class: type[NldBaseModel],
+        query: str,
+    ) -> list[NldBaseModel]:
+        """Read model instances from the rows a SELECT returns."""
+        result = self.connector.execute_query(query)
         if result.failed():
             # Surface the underlying error instead of masking it as
             # "no rows" — a permission error or bad SQL must not be

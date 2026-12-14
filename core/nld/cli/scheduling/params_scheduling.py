@@ -14,6 +14,18 @@ environment = click.option(
     ),
 )
 
+catalog_folder = click.option(
+    "--catalog",
+    "catalog",
+    type=str,
+    default=None,
+    required=False,
+    help=(
+        "Folder holding nld_project_catalog.yml: external predecessors are then "
+        "checked against the flows of the other products (not checked without it)."
+    ),
+)
+
 output_format = click.option(
     "--format",
     "output_format",
@@ -83,4 +95,65 @@ task_namespace = click.option(
     required=False,
     default=None,
     help="Namespace of the scheduled flow task",
+)
+
+next_task_name = click.option(
+    "--name",
+    "name",
+    required=False,
+    default=None,
+    help=(
+        "Name of the scheduled flow task to show the next ticks of. "
+        "Every schedule-triggered task when omitted."
+    ),
+)
+
+next_count = click.option(
+    "--count",
+    "count",
+    type=click.IntRange(min=1),
+    default=5,
+    show_default=True,
+    help="Number of next ticks to show per task.",
+)
+
+plan_from = click.option(
+    "--from",
+    "from_date",
+    required=True,
+    help=(
+        "First day of the range (YYYY-MM-DD), in the environment's scheduling timezone."
+    ),
+)
+
+plan_to = click.option(
+    "--to",
+    "to_date",
+    required=True,
+    help="Last day of the range (YYYY-MM-DD), included.",
+)
+
+plan_task_name = click.option(
+    "--name",
+    "name",
+    required=False,
+    default=None,
+    help=(
+        "Name of the scheduled flow task to plan. Every scheduled task when omitted."
+    ),
+)
+
+plan_display_format = click.option(
+    "--format",
+    "display_format",
+    type=click.Choice(
+        ["table", "json"],
+        case_sensitive=False,
+    ),
+    default="table",
+    show_default=True,
+    help=(
+        "'table' prints an aligned table; 'json' prints the expected runs as JSON "
+        "on stdout."
+    ),
 )

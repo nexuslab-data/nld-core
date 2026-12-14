@@ -41,6 +41,22 @@ class ConnectorDeployCapabilities(NldBaseModel):
     primary key to an existing table: engines without it (SQLite,
     which has no ALTER TABLE ADD CONSTRAINT at all) get the key
     declared inline in the rebuilt table's CREATE instead.
+    ``rebuild_in_transaction`` declares that a whole REBUILD, its post
+    hooks included, can run in one transaction: readers go from the old
+    table to the complete new one, and a failure leaves the old one.
+    ``unsized_data_types`` lists the comparable types whose declared size
+    the engine ignores and never reports back: DuckDB reads a declared
+    ``VARCHAR(26)`` back as ``VARCHAR``. Their size always compares as
+    ``(0, 0)``, so a declared size never reads as a change or as drift.
+    ``unique_on_primary_key`` declares that the engine accepts a unique
+    constraint on exactly the primary key's columns. Snowflake refuses
+    one ("Primary Key with the signature already exists"), so there a
+    field-level ``unique`` on a single-column primary key is not
+    deployed: the primary key already declares that uniqueness.
+    ``masking_policies`` declares that the engine can attach warehouse
+    masking policies to columns and that the deploy manages them. Every
+    connector sets it explicitly, so a new engine never silently
+    inherits "unsupported".
     """
 
     dialect: str
@@ -56,8 +72,19 @@ class ConnectorDeployCapabilities(NldBaseModel):
     comparable_data_type_aliases: dict[str, str] = {}
     default_data_type_sizes: dict[str, tuple[int, int]] = {}
     enforce_field_order_default: bool
+    masking_policies: bool = False
+    rebuild_in_transaction: bool = False
     rename_column_in_place: bool
     rename_table_in_place: bool
+    unsized_data_types: list[str] = []
+    unique_on_primary_key: bool = True
+
+
+def deploys_primary_key_unique(
+    capabilities: ConnectorDeployCapabilities | None = None,
+) -> bool:
+    """Return whether a unique duplicating the primary key is deployed."""
+    return capabilities is None or capabilities.unique_on_primary_key
 
 
 def normalize_comparable_data_type(
@@ -101,8 +128,12 @@ def normalize_comparable_type_size(
     an alias can merge types with distinct defaults: a bare Snowflake
     ``CHAR`` is ``VARCHAR(1)``, so it normalizes to ``(1, 0)``.
 
+    A type the engine stores without a size normalizes to ``(0, 0)``
+    whatever the declaration says, since the read-back never has one.
+
     Example: ``("INTEGER", 0, 0)`` and ``("NUMBER", 38, 0)`` both
     normalize to ``(0, 0)`` on Snowflake, ``("NUMBER", 18, 2)`` stays.
+    On DuckDB ``("VARCHAR", 26, 0)`` normalizes to ``(0, 0)``.
     """
     if capabilities is None:
         return length, precision
@@ -111,6 +142,8 @@ def normalize_comparable_type_size(
         data_type,
         capabilities=capabilities,
     )
+    if comparable_type in capabilities.unsized_data_types:
+        return 0, 0
     size = (length, precision)
     if size == (0, 0):
         upper_type = data_type.upper().strip() if data_type else ""

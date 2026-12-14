@@ -24,6 +24,10 @@ SNOWFLAKE_DEPLOY_CAPABILITIES = ConnectorDeployCapabilities(
     ),
     default_data_type_sizes=SNOWFLAKE_CONNECTOR_DEFINITION.default_data_type_sizes,
     enforce_field_order_default=True,
+    masking_policies=True,
     rename_column_in_place=True,
     rename_table_in_place=True,
+    # Snowflake refuses a UNIQUE constraint whose columns are exactly
+    # the primary key's, whatever its constraint name.
+    unique_on_primary_key=False,
 )

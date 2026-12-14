@@ -62,7 +62,7 @@ class DriftReport(NldBaseModel):
 def _comparable_fields(
     snapshot: StructureSchemaSnapshot,
     capabilities: ConnectorDeployCapabilities | None = None,
-) -> dict[str, tuple[str, int, int, bool]]:
+) -> dict[str, tuple[str, int, int, bool, str | None]]:
     """Index the snapshot fields by name with their physical attributes.
 
     The size is normalized again on read: a snapshot recorded before
@@ -70,7 +70,9 @@ def _comparable_fields(
     default (``VARCHAR(16777216)``) the live read-back reports bare.
     """
 
-    def field_key(field: StructureSchemaSnapshotField) -> tuple[str, int, int, bool]:
+    def field_key(
+        field: StructureSchemaSnapshotField,
+    ) -> tuple[str, int, int, bool, str | None]:
         length, precision = normalize_comparable_type_size(
             field.data_type,
             length=field.length,
@@ -85,6 +87,7 @@ def _comparable_fields(
             length,
             precision,
             field.nullable,
+            field.masking_policy,
         )
 
     return {field.name: field_key(field) for field in snapshot.fields}

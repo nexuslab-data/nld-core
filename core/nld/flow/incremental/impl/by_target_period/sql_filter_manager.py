@@ -15,11 +15,15 @@ from nld.flow.incremental.impl.by_target_period.state import (
     ByTargetPeriodProcessingState,
 )
 from nld.structure import Structure
-from nld.utils.sqlglot.utils import find_table_references, get_table_alias_or_name
+from nld.utils.sqlglot.utils import (
+    SqlExpr,
+    find_table_references,
+    get_table_alias_or_name,
+)
 
 
 def resolve_master_table_references(
-    parsed: exp.Expression,
+    parsed: SqlExpr,
     predecessors: dict[str, DataFlowStructurePredecessor],
     input_database_names: dict[str, str] | None = None,
 ) -> list[tuple[str, Structure, list[exp.Table]]]:

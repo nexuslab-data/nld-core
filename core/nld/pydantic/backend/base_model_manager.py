@@ -228,6 +228,45 @@ class NldBaseModelManager(ABC):
         raise NotImplementedMethodException(self.__class__, "read_models")
 
     @abc.abstractmethod
+    def read_models_from_query(
+        self,
+        model_class: type[NldBaseModel],
+        query: str,
+    ) -> list[NldBaseModel]:
+        """Read model instances from the rows a SELECT returns.
+
+        ``read_models`` covers one table filtered by equality; this is the
+        read path for anything wider (a window function, a join, an
+        aggregate), with the same decoding of the returned rows. A failed
+        query raises: it must never look like an empty result.
+        """
+        raise NotImplementedMethodException(self.__class__, "read_models_from_query")
+
+    @abc.abstractmethod
+    def get_table_reference(
+        self,
+        schema_name: str,
+        table_name: str,
+    ) -> str:
+        """Render a table reference the way this manager's own queries do."""
+        raise NotImplementedMethodException(self.__class__, "get_table_reference")
+
+    @abc.abstractmethod
+    def render_sql_literal(
+        self,
+        value: Any,
+    ) -> str:
+        """Render a value as a SQL literal, prepared the way it is stored.
+
+        A literal compared with a stored column has to be prepared the way
+        this manager wrote that column, or the comparison goes wrong. A
+        ``datetime`` becomes a ``TIMESTAMPTZ`` cast on PostgreSQL, DuckDB
+        and Snowflake, a ``TIMESTAMP`` cast on BigQuery, and ISO 8601 UTC
+        text on SQLite, which compares timestamps as text.
+        """
+        raise NotImplementedMethodException(self.__class__, "render_sql_literal")
+
+    @abc.abstractmethod
     def _prepare_value(self, value: Any) -> Any:
         """
         Prepare a value for insertion into the database.

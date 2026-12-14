@@ -20,6 +20,7 @@ from .registry import FlowAlertTransportRegistry, get_flow_alert_transport_regis
 from .service import FlowAlertingService
 from .transports import (
     BUILTIN_FLOW_ALERT_TRANSPORT_CLASSES,
+    FlowAlertDeliveryException,
     FlowAlertTransport,
     SlackAlertTransport,
     TelegramAlertTransport,
@@ -32,6 +33,7 @@ __all__ = [
     "EXECUTION_REFERENCE_ENV_VAR",
     "EXECUTION_URL_ENV_VAR",
     "FlowAlert",
+    "FlowAlertDeliveryException",
     "FlowAlertItem",
     "FlowAlertLevel",
     "FlowAlertTransport",

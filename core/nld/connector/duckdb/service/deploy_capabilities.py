@@ -22,6 +22,9 @@ DUCKDB_DEPLOY_CAPABILITIES = ConnectorDeployCapabilities(
         DUCKDB_CONNECTOR_DEFINITION.comparable_data_type_aliases
     ),
     enforce_field_order_default=False,
+    masking_policies=False,
     rename_column_in_place=True,
     rename_table_in_place=True,
+    # DuckDB ignores string lengths, and TEXT is an alias of VARCHAR.
+    unsized_data_types=["VARCHAR"],
 )

@@ -160,6 +160,17 @@ class StructureAuditRunTask(StandardTask):
         ]
         pk_names = {field.name for field in structure.get_primary_key_fields()}
         date_field = self._date_coverage_field(structure)
+        sensitive_names = set(structure.get_sensitive_field_names())
+        if date_field in sensitive_names:
+            date_field = None
+        sensitive_business_names = [
+            field.name for field in business_fields if field.name in sensitive_names
+        ]
+        if sensitive_business_names:
+            self.log_info(
+                f"Profiling {len(sensitive_business_names)} sensitive column(s) "
+                f"without their values: {', '.join(sensitive_business_names)}"
+            )
 
         sample_info = (
             f"a sample of at most {self.sample} row(s)"
@@ -174,7 +185,11 @@ class StructureAuditRunTask(StandardTask):
             schema_name=schema,
             table_name=table,
             columns=[
-                ColumnProfileSpec(name=field.name, data_type=field.data_type or None)
+                ColumnProfileSpec(
+                    name=field.name,
+                    data_type=field.data_type or None,
+                    measure_values=field.name not in sensitive_names,
+                )
                 for field in business_fields
             ],
             date_field=date_field,
@@ -202,6 +217,7 @@ class StructureAuditRunTask(StandardTask):
             pk_names=pk_names,
             date_field=date_field,
             profile=profile,
+            sensitive_names=sensitive_names,
         )
 
         file_output_service.write_yaml_file(
@@ -236,21 +252,24 @@ class StructureAuditRunTask(StandardTask):
         pk_names: set[str],
         date_field: str | None,
         profile: TableProfile,
+        sensitive_names: set[str],
     ) -> StructureAudit:
         columns: dict[str, AuditColumn] = {}
         for field in business_fields:
+            is_sensitive = field.name in sensitive_names
             measured = profile.columns.get(field.name)
             coverage = AuditColumnCoverage()
             distribution = None
             if measured is not None:
+                # A custom profiler may ignore measure_values: drop the values here too.
                 coverage = AuditColumnCoverage(
                     non_null=measured.non_null,
                     pct=measured.pct,
                     distinct=measured.distinct,
-                    min=measured.min,
-                    max=measured.max,
+                    min=None if is_sensitive else measured.min,
+                    max=None if is_sensitive else measured.max,
                 )
-                if measured.distribution is not None:
+                if measured.distribution is not None and not is_sensitive:
                     distribution = AuditDistribution(
                         top_n=measured.distribution.top_n,
                         truncated=measured.distribution.truncated,
@@ -270,6 +289,7 @@ class StructureAuditRunTask(StandardTask):
                 primary_key=field.name in pk_names,
                 coverage=coverage,
                 distribution=distribution,
+                sensitive=is_sensitive,
             )
 
         date_coverage = None

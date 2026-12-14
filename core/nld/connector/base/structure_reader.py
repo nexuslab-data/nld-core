@@ -8,6 +8,7 @@ import pandas as pd
 from nld.structure import Structure
 
 from .connector import DataConnector, SQLDataConnector
+from .masking_policy_state import MaskingPolicyState
 
 
 def escape_sql_literal(value: str) -> str:
@@ -103,6 +104,23 @@ class ConnectorStructureReader[CONNECTOR: DataConnector[Any]](ABC):
         """
         ...
 
+    def get_bound_dependents(
+        self,
+        schema: str,
+        object_names: list[str],
+    ) -> list[str]:
+        """Return what keeps pointing to these objects once they are renamed.
+
+        Some engines bind a dependent to the object itself: after a
+        table swap it follows the archived table instead of the new one.
+        What belongs to the given objects is left out, since it is
+        rebuilt or dropped with them. Engines that resolve dependents by
+        name return an empty list.
+
+        Example: ``["policy entitled on table records"]``
+        """
+        return []
+
     def get_dependent_views(
         self,
         schema: str,
@@ -125,6 +143,47 @@ class ConnectorStructureReader[CONNECTOR: DataConnector[Any]](ABC):
         directly depend on it, read in one call rather than one
         ``get_dependent_views`` query per BFS frontier node. Engines
         without dependency detection return an empty mapping.
+        """
+        return {}
+
+    def get_row_security(
+        self,
+        schema: str,
+        object_name: str,
+    ) -> list[str]:
+        """Return the row security attached to a table, one entry per element.
+
+        Engines that do not attach row security to the table itself
+        return an empty list.
+
+        Example: ``["policy tenant_isolation", "row level security"]``
+        """
+        return []
+
+    def read_masking_policy_state(self, schema: str) -> MaskingPolicyState:
+        """Return the nld-managed masking policies of a schema and their columns.
+
+        Engines without masking policies return an empty state.
+        """
+        return MaskingPolicyState()
+
+    def read_masking_policy_body(
+        self,
+        schema: str,
+        policy_name: str,
+    ) -> str | None:
+        """Return the body of a masking policy as the warehouse stores it."""
+        return None
+
+    def read_table_masking_policies(
+        self,
+        schema: str,
+        table_name: str,
+    ) -> dict[str, str]:
+        """Return every masking policy of a table, nld's or not.
+
+        Maps the lower-case column name to the fully qualified lower-case
+        policy name. The table must exist.
         """
         return {}
 

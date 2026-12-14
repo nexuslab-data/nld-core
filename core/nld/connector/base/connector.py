@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
-from sqlglot import exp
 
 from nld.exceptions import NotImplementedMethodException
 from nld.structure import Structure
@@ -17,6 +16,7 @@ from nld.utils.mixin import NldMixIn
 from nld.utils.sqlglot import get_query_statement_type, is_select_query
 from nld.utils.sqlglot.base_ddl import BaseSqlglotDDLBuilder
 from nld.utils.sqlglot.base_dml import BaseSqlglotDMLBuilder
+from nld.utils.sqlglot.utils import SqlExpr
 
 from .connection import ConnectionWrapper
 from .connector_definition import ConnectorDefinition
@@ -226,6 +226,23 @@ class SQLDataConnector[CONNECTION_WRAPPER: ConnectionWrapper[Any, Any]](
         """SQL engines can profile data via aggregate queries."""
         return True
 
+    def set_session_read_only(self) -> bool:
+        """Make the open session refuse every write, when the engine can.
+
+        For tooling that only looks at an environment. Returns whether the
+        session is now protected; engines without a session-level switch
+        return False and rely on the caller issuing reads only.
+        """
+        return False
+
+    def get_configured_role(self) -> str | None:
+        """Return the role the connection is configured to act with, if any.
+
+        Engines without roles, or connections that leave the role to the
+        user's default, return None.
+        """
+        return None
+
     def commit(self) -> None:
         """Commit the engine's current transaction, when it has one.
 
@@ -234,7 +251,12 @@ class SQLDataConnector[CONNECTION_WRAPPER: ConnectionWrapper[Any, Any]](
         the underlying connection when it exposes a commit and does
         nothing otherwise (engines without a transaction concept, or
         whose ``execute_query`` already commits per statement).
+
+        Inside a ``transaction`` block it does nothing either: the block
+        commits once when it ends, and an earlier commit would split it.
         """
+        if self._in_transaction:
+            return
         connection = getattr(self.connection_wrapper, "connection", None)
         if connection is not None and hasattr(connection, "commit"):
             connection.commit()
@@ -814,7 +836,7 @@ class SQLDataConnector[CONNECTION_WRAPPER: ConnectionWrapper[Any, Any]](
     def delete_where(
         self,
         table_path: str,
-        condition: exp.Expression,
+        condition: SqlExpr,
         **kwargs: Any,
     ) -> QueryExecResult:
         """Delete the rows of a table matching a condition.
@@ -933,6 +955,41 @@ class SQLDataConnector[CONNECTION_WRAPPER: ConnectionWrapper[Any, Any]](
         )
         return self._execute_in_transaction(steps)
 
+    def _read_masking_policies_to_keep(
+        self,
+        table_path: str,
+        structure: Structure,
+    ) -> dict[str, str]:
+        """Read the nld masking policies the live table carries on its columns.
+
+        The deploy is the only writer of masking state, so a run replays
+        what is attached instead of resolving governance. Nothing is read
+        for an engine without masking policies, a structure without
+        sensitive fields or a table that does not exist yet. Policies nld
+        does not manage are not replayed.
+
+        Returns:
+            The policy name by lower-case column name, or an empty dict.
+        """
+        if (
+            not self.get_deploy_capabilities().masking_policies
+            or not structure.get_sensitive_field_names()
+            or not self.does_object_exist(object_path=table_path)
+        ):
+            return {}
+        schema_name, table_name = self._split_object_path(table_path)
+        live_policies = self.get_structure_reader().read_table_masking_policies(
+            schema=schema_name,
+            table_name=table_name,
+        )
+        managed_prefix = f"{schema_name.lower()}.nld_mask_"
+        column_names = {field.name.lower() for field in structure.get_all_fields()}
+        return {
+            column: policy[len(schema_name) + 1 :]
+            for column, policy in live_policies.items()
+            if policy.startswith(managed_prefix) and column in column_names
+        }
+
     def _replace_table_with_create_or_replace(
         self,
         table_path: str,
@@ -944,10 +1001,12 @@ class SQLDataConnector[CONNECTION_WRAPPER: ConnectionWrapper[Any, Any]](
         The engine swaps the table atomically: readers keep the previous
         table until the statement succeeds, and a failure leaves it in
         place. The definition is the structure's CREATE TABLE, so the
-        declared types win over the query's. The statements structure
-        deploy runs after CREATE TABLE (e.g. UNIQUE constraints) follow
-        the swap. The engines report no row count for a CREATE TABLE ...
-        AS, so the loaded rows are counted afterwards.
+        declared types win over the query's. The nld masking policies
+        attached to the live table stay attached: the replacement is
+        created with them inline, so it is never readable unmasked. The
+        statements structure deploy runs after CREATE TABLE (e.g. UNIQUE
+        constraints) follow the swap. The engines report no row count for a
+        CREATE TABLE ... AS, so the loaded rows are counted afterwards.
         """
         table_path = self.clean_object_path(table_path)
         schema_name, table_name = self._split_object_path(table_path)
@@ -955,6 +1014,10 @@ class SQLDataConnector[CONNECTION_WRAPPER: ConnectionWrapper[Any, Any]](
             self.get_structure_diff_ddl_statement_builder().build_create_table_statements(
                 structure=structure.model_copy(update={"name": table_name}),
                 schema_name=schema_name,
+                masking_policies=self._read_masking_policies_to_keep(
+                    table_path=table_path,
+                    structure=structure,
+                ),
             )
         )
         replace_result = self.execute_query(

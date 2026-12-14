@@ -57,6 +57,7 @@ from .deployment_scope_manager import (
     DeploymentScopeManager,
     DeploymentScopeRow,
 )
+from .ensured_backend_tables import EnsuredBackendTables
 from .namespace_deploy_scope import (
     DeployTarget,
     NamespaceDeployNotEnabledError,
@@ -86,6 +87,7 @@ __all__ = [
     "DeploymentLockedError",
     "DeploymentScopeManager",
     "DeploymentScopeRow",
+    "EnsuredBackendTables",
     "FlowReloadChange",
     "FlowRenameChange",
     "NLD_DEPLOYMENT_CHANGE_DIRECTIVE_TABLE",

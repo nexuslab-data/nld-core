@@ -1,6 +1,6 @@
 from nld.flow.alerting.registry import get_flow_alert_transport_registry
 
-from .base import FlowAlertTransport
+from .base import FlowAlertDeliveryException, FlowAlertTransport
 from .slack import SlackAlertTransport, build_slack_payload
 from .telegram import TelegramAlertTransport, build_telegram_text
 
@@ -22,6 +22,7 @@ _register_builtins()
 
 __all__ = [
     "BUILTIN_FLOW_ALERT_TRANSPORT_CLASSES",
+    "FlowAlertDeliveryException",
     "FlowAlertTransport",
     "SlackAlertTransport",
     "TelegramAlertTransport",

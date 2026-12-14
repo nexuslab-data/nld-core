@@ -29,6 +29,7 @@ SQLITE_DEPLOY_CAPABILITIES = ConnectorDeployCapabilities(
     # protect the ones depending on a table it is about to change.
     detects_dependent_views=True,
     enforce_field_order_default=False,
+    masking_policies=False,
     rename_column_in_place=True,
     rename_table_in_place=True,
 )

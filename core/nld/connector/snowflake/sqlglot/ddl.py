@@ -1,6 +1,7 @@
 from sqlglot import exp
 
 from nld.utils.sqlglot.base_ddl import BaseSqlglotDDLBuilder
+from nld.utils.sqlglot.utils import drop_expression
 
 
 class SnowflakeSqlglotDDLBuilder(BaseSqlglotDDLBuilder):
@@ -22,15 +23,19 @@ class SnowflakeSqlglotDDLBuilder(BaseSqlglotDDLBuilder):
         primary_key_name: str | None = None,
         if_not_exists: bool = False,
         column_defaults: dict[str, str] | None = None,
+        column_masking_policies: dict[str, str] | None = None,
     ) -> str:
         """Build a CREATE TABLE with unquoted identifiers.
 
         Defaults are inlined in the column definitions: Snowflake
         cannot add a scalar default to an existing column (``SET
         DEFAULT`` is reserved for sequences), so CREATE is the only
-        place a default can be declared.
+        place a default can be declared. Masking policies are inlined
+        too, so a table never exists unmasked: ``column_masking_policies``
+        maps a column to its qualified policy name.
         """
         defaults = column_defaults or {}
+        masking_policies = column_masking_policies or {}
         col_defs: list[exp.Expression] = []
         for col_name, col_type, col_not_null in columns:
             constraints = []
@@ -49,6 +54,18 @@ class SnowflakeSqlglotDDLBuilder(BaseSqlglotDDLBuilder):
             if col_not_null:
                 constraints.append(
                     exp.ColumnConstraint(kind=exp.NotNullColumnConstraint())
+                )
+            masking_policy = masking_policies.get(col_name)
+            if masking_policy is not None:
+                constraints.append(
+                    exp.ColumnConstraint(
+                        kind=exp.MaskingPolicyColumnConstraint(
+                            this=exp.to_table(
+                                masking_policy,
+                                dialect=self._dialect,
+                            ),
+                        ),
+                    )
                 )
             col_defs.append(
                 exp.ColumnDef(
@@ -108,9 +125,9 @@ class SnowflakeSqlglotDDLBuilder(BaseSqlglotDDLBuilder):
         if_exists: bool = False,
     ) -> str:
         """Build a DROP TABLE with unquoted identifiers."""
-        drop = exp.Drop(
-            this=self._unquoted_table(schema, table),
-            kind="TABLE",
+        drop = drop_expression(
+            "TABLE",
+            self._unquoted_table(schema, table),
             exists=if_exists,
         )
         return drop.sql(dialect=self._dialect)
@@ -311,6 +328,76 @@ class SnowflakeSqlglotDDLBuilder(BaseSqlglotDDLBuilder):
     ) -> str:
         """Build the SHOW VIEWS listing whose text column carries definitions."""
         return f"SHOW VIEWS IN {self._show_scope(database=database, schema=schema)}"
+
+    def build_show_masking_policies_query(
+        self,
+        database: str,
+        schema: str,
+    ) -> str:
+        """Build the SHOW MASKING POLICIES listing of a schema."""
+        scope = self._show_scope(database=database, schema=schema)
+        return f"SHOW MASKING POLICIES IN {scope}"
+
+    def build_describe_masking_policy_query(
+        self,
+        database: str,
+        schema: str,
+        policy_name: str,
+    ) -> str:
+        """Build the DESCRIBE MASKING POLICY command, whose body is verbatim."""
+        return (
+            "DESCRIBE MASKING POLICY "
+            f"{self.quoted_catalog_identifier(database)}"
+            f".{self.quoted_catalog_identifier(schema)}"
+            f".{self.quoted_catalog_identifier(policy_name)}"
+        )
+
+    def build_masking_policy_references_query(
+        self,
+        database: str,
+        schema: str,
+        policy_names: list[str],
+    ) -> str:
+        """Build one statement listing the columns of several policies.
+
+        One ``POLICY_REFERENCES`` call per policy, combined with
+        ``UNION ALL`` so the schema is read in a single round trip.
+        """
+        quoted_database = self.quoted_catalog_identifier(database)
+        quoted_schema = self.quoted_catalog_identifier(schema)
+        selects = []
+        for policy_name in policy_names:
+            qualified_policy = (
+                f"{quoted_database}.{quoted_schema}"
+                f".{self.quoted_catalog_identifier(policy_name)}"
+            )
+            selects.append(
+                "SELECT POLICY_NAME, REF_DATABASE_NAME, REF_SCHEMA_NAME, "
+                "REF_ENTITY_NAME, REF_ENTITY_DOMAIN, REF_COLUMN_NAME "
+                f"FROM TABLE({quoted_database}.INFORMATION_SCHEMA.POLICY_REFERENCES("
+                f"POLICY_NAME => {self._literal(qualified_policy)}))"
+            )
+        return " UNION ALL ".join(selects)
+
+    def build_table_masking_policies_query(
+        self,
+        database: str,
+        schema: str,
+        table_name: str,
+    ) -> str:
+        """Build the query listing every masking policy attached to a table."""
+        quoted_database = self.quoted_catalog_identifier(database)
+        qualified_table = (
+            f"{quoted_database}.{self.quoted_catalog_identifier(schema)}"
+            f".{self.quoted_catalog_identifier(table_name)}"
+        )
+        return (
+            "SELECT POLICY_DB, POLICY_SCHEMA, POLICY_NAME, REF_COLUMN_NAME "
+            f"FROM TABLE({quoted_database}.INFORMATION_SCHEMA.POLICY_REFERENCES("
+            f"REF_ENTITY_NAME => {self._literal(qualified_table)}, "
+            "REF_ENTITY_DOMAIN => 'table')) "
+            "WHERE POLICY_KIND = 'MASKING_POLICY'"
+        )
 
     def build_show_primary_keys_query(
         self,

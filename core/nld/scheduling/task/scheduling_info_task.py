@@ -1,10 +1,21 @@
 from typing import Any, ClassVar
 
 from nld.parameters import ExecutionParameterDefinition
+from nld.scheduling.calendar import ScheduleCadence, is_cadence_below_declared
 from nld.scheduling.models import EnvironmentScheduling, ScheduleTrigger
-from nld.scheduling.services import SchedulingPolicy
+from nld.scheduling.scheduling_exceptions import NldSchedulingError
+from nld.scheduling.services import (
+    SchedulingGraph,
+    SchedulingPolicy,
+    SchedulingResolver,
+    describe_cadence,
+    describe_calendar,
+    describe_dependency_rule,
+)
 from nld.service import EntityTypeNames
 from nld.task.base import StandardTask
+
+BELOW_DECLARED_MARK = " \u26a0"
 
 
 class SchedulingInfoTask(StandardTask):
@@ -12,7 +23,14 @@ class SchedulingInfoTask(StandardTask):
 
     Covers the scheduled flow, the intended frequency, the effective retry
     budget with where it comes from, the free-form params, and the per
-    environment triggers.
+    environment triggers, with the alignment a predecessor overrides. For
+    each environment it also shows, for a flow-triggered task, which
+    predecessor runs it waits for in words (``after all 2 predecessors,
+    same day``), then the calendar nld derives, in the environment's
+    scheduling timezone, and the derived cadence next to the declared
+    frequency, marked when the task runs less often than it declares.
+    Deriving them resolves the scheduling graph of each environment the
+    task lists, over the whole project.
     """
 
     init_params: ClassVar[list[str | ExecutionParameterDefinition]] = [
@@ -29,8 +47,10 @@ class SchedulingInfoTask(StandardTask):
     ) -> None:
         super().__init__(**kwargs)
         self.execution_context.load_entities(
-            entity_types=[EntityTypeNames.FLOW_TASK],
-            namespace=namespace,
+            entity_types=[
+                EntityTypeNames.DATA_FLOW_DEFINITION,
+                EntityTypeNames.FLOW_TASK,
+            ],
         )
         registry = self.execution_context.entity_registry
         self.namespaced_flow_task = registry.get_flow_task(
@@ -42,6 +62,8 @@ class SchedulingInfoTask(StandardTask):
         self._policy = SchedulingPolicy(
             self.execution_context.project.scheduling_namespace_config,
         )
+        self._graphs: dict[str, SchedulingGraph] = {}
+        self._graph_errors: dict[str, str] = {}
 
     def run(self, **kwargs: Any) -> bool:
         """Display the scheduled flow task's declaration."""
@@ -125,6 +147,8 @@ class SchedulingInfoTask(StandardTask):
             active = "active" if self.flow_task.is_active_in(name) else "inactive"
             self.log_info(f"  - {name} ({active})")
             self._display_environment_trigger(env_scheduling=env_scheduling)
+            self._display_environment_rule(environment=name)
+            self._display_environment_calendar(environment=name)
             frequency = env_scheduling.frequency
             if frequency is not None:
                 self.log_info(f"      frequency  : {frequency}")
@@ -150,4 +174,81 @@ class SchedulingInfoTask(StandardTask):
         self.log_info(f"      trigger    : flow, {len(predecessors)} predecessor(s)")
         for predecessor in predecessors:
             scope = "external" if predecessor.external else "local"
+            if predecessor.alignment is not None:
+                scope = f"{scope}, alignment {predecessor.alignment}"
             self.log_info(f"        * {predecessor.name} ({scope})")
+
+    def _display_environment_rule(self, environment: str) -> None:
+        """Display which predecessor runs a flow-triggered task waits for.
+
+        Nothing is shown when the graph cannot be resolved or the task is not
+        scheduled there: the calendar line already says why.
+        """
+        graph = self._get_graph(environment)
+        node_id = self.namespaced_flow_task.id
+        if graph is None or not graph.has_node(node_id):
+            return
+        wording = describe_dependency_rule(
+            graph,
+            node_id=node_id,
+        )
+        if wording is not None:
+            self.log_info(f"      rule       : {wording}")
+
+    def _display_environment_calendar(self, environment: str) -> None:
+        """Display one environment's derived calendar and cadence."""
+        graph = self._get_graph(environment)
+        if graph is None:
+            self.log_info(
+                f"      calendar   : unavailable: {self._graph_errors[environment]}"
+            )
+            return
+        node_id = self.namespaced_flow_task.id
+        derived = ScheduleCadence.ON_DEMAND
+        if graph.has_node(node_id):
+            derived = graph.get_derived_cadence(node_id)
+        self.log_info(
+            "      calendar   : "
+            + describe_calendar(
+                graph,
+                node_id=node_id,
+                derived=derived,
+            )
+        )
+        declared = self.flow_task.resolved_frequency(environment)
+        mark = (
+            BELOW_DECLARED_MARK
+            if is_cadence_below_declared(
+                derived,
+                declared=declared,
+            )
+            else ""
+        )
+        cadence = describe_cadence(
+            derived,
+            declared=declared,
+        )
+        self.log_info(f"      cadence    : {cadence}{mark}")
+
+    def _get_graph(self, environment: str) -> SchedulingGraph | None:
+        """Resolve an environment's graph once, None when resolution fails.
+
+        A broken scheduling elsewhere in the project must not hide this
+        task's declaration, so the error is kept for display instead.
+        """
+        if environment in self._graphs:
+            return self._graphs[environment]
+        if environment in self._graph_errors:
+            return None
+        environments = self.execution_context.project.environments
+        try:
+            graph = SchedulingResolver(
+                environment=environment,
+                registry=self.execution_context.entity_registry,
+                timezone=environments.get_scheduling_timezone(environment),
+            ).resolve()
+        except NldSchedulingError as error:
+            self._graph_errors[environment] = str(error)
+            return None
+        self._graphs[environment] = graph
+        return graph

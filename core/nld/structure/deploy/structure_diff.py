@@ -35,6 +35,14 @@ class CharacterisationDiff(NldBaseModel):
     linked_fields_to: list[str] | None = None
 
 
+class MaskingPolicyDiff(NldBaseModel):
+    """Describes a masking policy attached, removed or switched on a field."""
+
+    field_name: str
+    policy_from: str | None = None
+    policy_to: str | None = None
+
+
 class StructureDiff(NldBaseModel):
     """Aggregates all differences between a desired and current structure."""
 
@@ -43,6 +51,7 @@ class StructureDiff(NldBaseModel):
     field_diffs: list[FieldDiff] = []
     characterisation_diffs: list[CharacterisationDiff] = []
     order_mismatch: bool = False
+    masking_policy_diffs: list[MaskingPolicyDiff] = []
 
     def has_changes(self) -> bool:
         """Return True if the table is new or any differences exist."""
@@ -51,6 +60,7 @@ class StructureDiff(NldBaseModel):
             or len(self.field_diffs) > 0
             or len(self.characterisation_diffs) > 0
             or self.order_mismatch
+            or len(self.masking_policy_diffs) > 0
         )
 
     def is_new_table(self) -> bool:

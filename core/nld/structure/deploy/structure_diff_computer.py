@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any
 
 from nld.connector.base.deploy_capabilities import (
     ConnectorDeployCapabilities,
+    deploys_primary_key_unique,
     normalize_comparable_data_type,
     normalize_comparable_type_size,
 )
@@ -11,6 +12,7 @@ from nld.structure.deploy.structure_diff import (
     CharacterisationDiff,
     DiffAction,
     FieldDiff,
+    MaskingPolicyDiff,
     StructureDiff,
 )
 from nld.structure.field.field import Field
@@ -68,6 +70,8 @@ class StructureDiffComputer:
         self,
         desired: Structure,
         current: Structure | None,
+        desired_masking_policies: dict[str, str] | None = None,
+        current_masking_policies: dict[str, str] | None = None,
     ) -> StructureDiff:
         """Compute the diff between desired and current structures.
 
@@ -75,6 +79,10 @@ class StructureDiffComputer:
             desired: The target structure definition from YAML.
             current: The current structure from the database,
                 or None if the table does not exist.
+            desired_masking_policies: Policy name by lower-case field name
+                the structure must carry.
+            current_masking_policies: Policy name by lower-case field name
+                the live table carries.
 
         Returns:
             StructureDiff with all detected differences.
@@ -102,7 +110,37 @@ class StructureDiffComputer:
                 desired=desired,
                 current=current,
             ),
+            masking_policy_diffs=self._compute_masking_policy_diffs(
+                desired=desired,
+                desired_masking_policies=desired_masking_policies or {},
+                current_masking_policies=current_masking_policies or {},
+            ),
         )
+
+    def _compute_masking_policy_diffs(
+        self,
+        desired: Structure,
+        desired_masking_policies: dict[str, str],
+        current_masking_policies: dict[str, str],
+    ) -> list[MaskingPolicyDiff]:
+        """Diff the policy of every desired field, added ones included.
+
+        A new table never reaches this: its policies are inlined in the CREATE.
+        """
+        diffs: list[MaskingPolicyDiff] = []
+        for field in desired.get_all_fields():
+            key = field.name.lower()
+            policy_from = current_masking_policies.get(key)
+            policy_to = desired_masking_policies.get(key)
+            if policy_from != policy_to:
+                diffs.append(
+                    MaskingPolicyDiff(
+                        field_name=field.name,
+                        policy_from=policy_from,
+                        policy_to=policy_to,
+                    ),
+                )
+        return diffs
 
     def _compute_order_mismatch(
         self,
@@ -327,7 +365,11 @@ class StructureDiffComputer:
         diffs: list[CharacterisationDiff] = []
 
         desired_map = self._build_characterisation_map(
-            desired.get_deployable_characterisations(),
+            desired.get_deployable_characterisations(
+                include_primary_key_unique=deploys_primary_key_unique(
+                    self._capabilities,
+                ),
+            ),
         )
         current_map = self._build_characterisation_map(current.characterisations)
 

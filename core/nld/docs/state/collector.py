@@ -1,14 +1,27 @@
 import datetime
+import tempfile
 from typing import Any, cast
 
 from nld.connector.base.connector import SQLDataConnector
-from nld.docs.models import ProjectSnapshot
+from nld.docs.models import DocsFlowSummary, ProjectSnapshot
+from nld.docs.schedule_description import collect_next_runs
+from nld.docs.state.connectors import (
+    StateConnectorPool,
+    StateConnectorUnavailableError,
+)
 from nld.docs.state.errors import categorise_backend_error
 from nld.docs.state.models import (
+    RUN_OUTCOME_FAILED,
+    RUN_OUTCOME_INTERRUPTED,
+    RUN_OUTCOME_RUNNING,
+    RUN_OUTCOME_SUCCEEDED,
+    RUN_OUTCOME_WARNING,
     SLA_STATUS_FAILED,
+    SLA_STATUS_INTERRUPTED,
     SLA_STATUS_LATE,
     SLA_STATUS_NEVER_RUN,
     SLA_STATUS_ON_TIME,
+    SLA_STATUS_PAUSED,
     SLA_STATUS_RUNNING,
     SLA_STATUS_UNKNOWN,
     STATE_STATUS_OK,
@@ -16,23 +29,32 @@ from nld.docs.state.models import (
     DocsBackendState,
     DocsFlowDeploymentState,
     DocsFlowExecutionState,
+    DocsFlowRun,
     DocsFlowSlaState,
     DocsLiveState,
     DocsStateSection,
     DocsStructureDeploymentState,
     DocsStructureFreshnessState,
 )
+from nld.docs.state.target import DocsStateTarget
+from nld.flow.config import ConnectorConfig
+from nld.flow.definition.flow_definition import NamespacedDataFlowDefinition
 from nld.flow.deploy import (
     FlowDeployMetadataManager,
     compute_flow_yaml_hash,
 )
-from nld.flow.execution import ExecutionStateManagerFactory
+from nld.flow.execution import (
+    ExecutionBackendReader,
+    ExecutionStateManagerFactory,
+    FlowExecutionInfo,
+    FlowExecutionRecord,
+    read_record_from_manager,
+)
 from nld.flow.state.state_backend_connector_resolver import (
+    StateBackendConnector,
     build_effective_state_backend_connector_config_wrapper,
-    build_state_backend_connector_wrapper,
 )
 from nld.flow.utils.flow_execution_params import FlowExecStatus
-from nld.pydantic import NldNamespace
 from nld.scheduling import ExecutionFrequency
 from nld.service import EntityTypeNames
 from nld.structure.deploy import (
@@ -43,22 +65,38 @@ from nld.task.context import NldExecutionContext
 
 SLA_TOLERANCE_RATIO: float = 1.5
 
-EXECUTION_SUCCESS_STATUSES: frozenset[str] = frozenset(
-    {
-        FlowExecStatus.SUCCEEDED.value,
-        FlowExecStatus.SUCCEEDED_WITH_WARNING.value,
-    }
-)
+# How far back the history goes. Run durations, success rates and the period
+# views of #760 need a quarter of history, as decided on #760.
+DEFAULT_HISTORY_DAYS: int = 90
+
+# The runs the docs read per flow. A thousand cover a daily flow's 90 days and
+# an hourly flow's 41; the execution reader keeps its own default (30) for its
+# other callers.
+DEFAULT_HISTORY_RUNS: int = 1000
+
+# A run that has not written its end after this long is taken for killed. One
+# that really lasts longer reads as interrupted until it ends, then corrects
+# itself; the opposite default would show a dead run as running for ever.
+RUNNING_MAX_AGE: datetime.timedelta = datetime.timedelta(hours=24)
+
+# An error reaches the page once per run of the history, stack trace included.
+MAX_ERROR_LENGTH: int = 2000
 
 NO_EXECUTION_MESSAGE: str = "No execution recorded yet."
 
+_OUTCOME_BY_STATUS: dict[str, str] = {
+    FlowExecStatus.SUCCEEDED.value: RUN_OUTCOME_SUCCEEDED,
+    FlowExecStatus.SUCCEEDED_WITH_WARNING.value: RUN_OUTCOME_WARNING,
+    FlowExecStatus.FAILED.value: RUN_OUTCOME_FAILED,
+}
 
-def _split_entity_id(entity_id: str) -> tuple[str, str]:
-    """Split ``namespace.name`` into its two parts, root namespace aware."""
-    namespace, separator, name = entity_id.rpartition(".")
-    if not separator:
-        return NldNamespace.ROOT_VALUE, entity_id
-    return namespace, name
+
+# The outcomes that decide the SLA on their own; after a success the age does.
+_SLA_STATUS_BY_OUTCOME: dict[str, str] = {
+    RUN_OUTCOME_FAILED: SLA_STATUS_FAILED,
+    RUN_OUTCOME_INTERRUPTED: SLA_STATUS_INTERRUPTED,
+    RUN_OUTCOME_RUNNING: SLA_STATUS_RUNNING,
+}
 
 
 def _age_seconds(
@@ -83,6 +121,41 @@ def expected_interval_seconds(frequency_value: str | None) -> int | None:
     return frequency.expected_interval_seconds
 
 
+def classify_run_outcome(
+    info: FlowExecutionInfo,
+    now: datetime.datetime,
+    is_latest: bool,
+) -> str:
+    """Tell what became of one recorded execution.
+
+    An execution writes its header without a status when it starts and
+    completes it at the end. Without an end it is still running, unless it
+    was killed first (out of memory, evicted pod), which is certain once a
+    newer run of the flow exists or the run is older than any run lasts.
+    """
+    outcome = _OUTCOME_BY_STATUS.get((info.execution_status or "").upper())
+    if outcome is not None:
+        return outcome
+    age = _age_seconds(moment=info.started_at, now=now)
+    if is_latest and age is not None and age <= RUNNING_MAX_AGE.total_seconds():
+        return RUN_OUTCOME_RUNNING
+    return RUN_OUTCOME_INTERRUPTED
+
+
+def _duration_seconds(info: FlowExecutionInfo) -> float | None:
+    """Return how long a completed execution took."""
+    if info.started_at is None or info.ended_at is None:
+        return None
+    return (info.ended_at - info.started_at).total_seconds()
+
+
+def _shorten(text: str | None) -> str | None:
+    """Cut a recorded error to what a page can carry once per run."""
+    if text is None or len(text) <= MAX_ERROR_LENGTH:
+        return text
+    return text[:MAX_ERROR_LENGTH] + "…"
+
+
 class LiveStateCollector:
     """Reads the running system's state for the docs UI.
 
@@ -96,44 +169,99 @@ class LiveStateCollector:
         execution_context: NldExecutionContext,
         snapshot: ProjectSnapshot,
         environment: str | None = None,
+        connection_profile: str | None = None,
+        runs_per_flow: int = DEFAULT_HISTORY_RUNS,
     ) -> None:
         self.execution_context = execution_context
         self.snapshot = snapshot
+        self.target = DocsStateTarget(
+            environment=environment,
+            connection_profile=connection_profile,
+        )
         self.environment = environment
-        self._unreachable_connectors: dict[str, str] = {}
+        self.runs_per_flow = runs_per_flow
+
+    @classmethod
+    def for_environment(
+        cls,
+        execution_context: NldExecutionContext,
+        snapshot: ProjectSnapshot,
+        environment: str | None = None,
+        profile_name: str | None = None,
+        runs_per_flow: int | None = None,
+    ) -> "LiveStateCollector":
+        """Build the collector of what ``--env`` and ``--profile-name`` name.
+
+        Raises when the project does not declare that environment: reading
+        the default database instead would answer another question.
+        """
+        target = DocsStateTarget.resolve(
+            environments=execution_context.project.environments,
+            environment=environment,
+            profile_name=profile_name,
+        )
+        return cls(
+            execution_context=execution_context,
+            snapshot=snapshot,
+            environment=target.environment,
+            connection_profile=target.connection_profile,
+            runs_per_flow=runs_per_flow or DEFAULT_HISTORY_RUNS,
+        )
 
     def collect(self) -> DocsLiveState:
         """Collect every state section, never raising on a backend failure.
 
-        The server answers from a request thread where the execution context
-        variable is not set, and the connector resolution requires it: the
-        collector enters its own context when none is current.
+        The connector resolution reads the *current* execution context, which
+        is unset in a request thread of the server and is the catalog's own
+        one while a platform is built. The collector therefore always runs in
+        the context of the project it describes, and puts back the one it
+        found.
         """
-        if NldExecutionContext.get_current() is not None:
+        previous = NldExecutionContext.get_current()
+        if previous is self.execution_context:
             return self._collect()
-        with self.execution_context:
-            return self._collect()
+        try:
+            with self.execution_context:
+                return self._collect()
+        finally:
+            if previous is not None:
+                previous.set_current()
 
     def _collect(self) -> DocsLiveState:
         """Collect every section, with the execution context set."""
-        self._unreachable_connectors = {}
         now = datetime.datetime.now(tz=datetime.UTC)
         state = DocsLiveState(
             collected_at=now,
             environment=self.environment,
+            connection_profile=self.target.profile_label,
+            history_days=DEFAULT_HISTORY_DAYS,
+        )
+        # Planned before any connection: a backend that does not answer
+        # must not cost the page its next runs.
+        state.next_runs = collect_next_runs(
+            flows=self.snapshot.flows,
+            after=now,
+            environment=self.environment,
         )
 
-        metadata_connector = self._collect_backend(state=state)
-        if metadata_connector is not None:
-            self._collect_deployments(
+        with StateConnectorPool(
+            execution_context=self.execution_context,
+            profile_name=self.target.connection_profile,
+        ) as connectors:
+            metadata_connector = self._collect_backend(
                 state=state,
-                metadata_connector=metadata_connector,
+                connectors=connectors,
             )
-
-        self._collect_executions(
-            state=state,
-            now=now,
-        )
+            if metadata_connector is not None:
+                self._collect_deployments(
+                    state=state,
+                    metadata_connector=metadata_connector,
+                )
+            self._collect_executions(
+                state=state,
+                connectors=connectors,
+                now=now,
+            )
         state.available = (
             state.backend.section.status == STATE_STATUS_OK
             or state.execution_section.status == STATE_STATUS_OK
@@ -148,6 +276,7 @@ class LiveStateCollector:
     def _collect_backend(
         self,
         state: DocsLiveState,
+        connectors: StateConnectorPool,
     ) -> SQLDataConnector[Any] | None:
         """Open the metadata backend declared by the project, if any."""
         connection_name = self.snapshot.project.metadata_backend_connector
@@ -166,15 +295,15 @@ class LiveStateCollector:
         try:
             connector = cast(
                 "SQLDataConnector[Any]",
-                self.execution_context.get_data_connector(
-                    name=connection_name,
-                    open_connection=True,
-                ),
+                connectors.get(connection_name=connection_name),
             )
             metadata_schema = connector.get_active_schema()
         except Exception as error:  # noqa: BLE001 - every backend failure degrades
-            message = categorise_backend_error(error=error)
-            self._unreachable_connectors[connection_name] = message
+            message = (
+                str(error)
+                if isinstance(error, StateConnectorUnavailableError)
+                else categorise_backend_error(error=error)
+            )
             state.backend = DocsBackendState(
                 section=DocsStateSection(
                     status=STATE_STATUS_UNAVAILABLE,
@@ -304,9 +433,10 @@ class LiveStateCollector:
     def _collect_executions(
         self,
         state: DocsLiveState,
+        connectors: StateConnectorPool,
         now: datetime.datetime,
     ) -> None:
-        """Read the latest execution of every flow that tracks its state."""
+        """Read the executions of every flow that tracks its state."""
         registry = self.execution_context.entity_registry
         registry_loaded = EntityTypeNames.DATA_FLOW_DEFINITION in registry.entities
         if not registry_loaded:
@@ -316,8 +446,14 @@ class LiveStateCollector:
             )
             return
 
+        # One SQL backend usually serves every flow of a project, so its
+        # records are read once for all of them, or fail once for all.
+        bulk_records: dict[str, dict[tuple[str, str], FlowExecutionRecord] | str] = {}
         executions: list[DocsFlowExecutionState] = []
-        reached_any = False
+        # The SQL backends then return only the runs the period shows, plus
+        # the latest run of each flow. The period filter of the execution
+        # state still applies, to that latest run and to the file backends.
+        history_start = now - datetime.timedelta(days=DEFAULT_HISTORY_DAYS)
         for flow_summary in self.snapshot.flows:
             namespaced_flow = registry.get_data_flow_definition(
                 entity_key=flow_summary.entity_key,
@@ -329,96 +465,39 @@ class LiveStateCollector:
             )
             if config_wrapper is None:
                 continue
-
-            # A connector that already refused one flow refuses them all:
-            # retrying it per flow multiplies one timeout by the flow count.
-            connector_name = config_wrapper.primary.connector
-            cached_failure = self._unreachable_connectors.get(connector_name)
-            if cached_failure is not None:
+            try:
+                record = self._read_record(
+                    flow=namespaced_flow,
+                    config=config_wrapper.primary,
+                    connectors=connectors,
+                    bulk_records=bulk_records,
+                    history_start=history_start,
+                )
+            except StateConnectorUnavailableError as error:
                 executions.append(
                     DocsFlowExecutionState(
                         flow_id=flow_summary.node_id,
-                        reached=False,
-                        message=cached_failure,
+                        message=str(error),
                     )
                 )
                 continue
-
-            try:
-                wrapper = build_state_backend_connector_wrapper(
-                    namespaced_data_flow_definition=namespaced_flow,
-                    execution_context=self.execution_context,
-                    open_connection=True,
-                )
-            except Exception as error:  # noqa: BLE001 - the connector is down
-                message = categorise_backend_error(error=error)
-                self._unreachable_connectors[connector_name] = message
-                executions.append(
-                    DocsFlowExecutionState(
-                        flow_id=flow_summary.node_id,
-                        reached=False,
-                        message=message,
-                    )
-                )
-                continue
-            if wrapper is None:
-                continue
-
-            try:
-                factory = ExecutionStateManagerFactory()
-                manager = factory.create_execution_backend_state_manager(
-                    state_backend_connector=wrapper.primary,
-                    flow_namespace=namespaced_flow.namespace,
-                    flow_name=namespaced_flow.model.name,
-                    data_flow_definition=namespaced_flow.model,
-                )
-                info = manager.get_latest_execution_info(with_steps=True)
             except Exception as error:  # noqa: BLE001 - one flow must not break all
                 executions.append(
                     DocsFlowExecutionState(
                         flow_id=flow_summary.node_id,
-                        reached=False,
                         message=categorise_backend_error(error=error),
                     )
                 )
                 continue
-
-            reached_any = True
-            if info is None:
-                executions.append(
-                    DocsFlowExecutionState(
-                        flow_id=flow_summary.node_id,
-                        reached=True,
-                        message=NO_EXECUTION_MESSAGE,
-                    )
-                )
-                continue
-
             executions.append(
-                DocsFlowExecutionState(
-                    flow_id=flow_summary.node_id,
-                    reached=True,
-                    flow_uid=info.flow_uid,
-                    execution_status=info.execution_status,
-                    started_at=info.started_at,
-                    ended_at=info.ended_at,
-                    duration_seconds=(
-                        (info.ended_at - info.started_at).total_seconds()
-                        if info.started_at is not None and info.ended_at is not None
-                        else None
-                    ),
-                    execution_error=info.execution_error,
-                    source_last_updated_at=info.source_last_updated_at,
-                    previous_layer_last_updated_at=(
-                        info.previous_layer_last_updated_at
-                    ),
-                    steps=[
-                        step.model_dump(mode="json", exclude_none=True)
-                        for step in getattr(info, "steps", []) or []
-                    ],
+                self._build_execution_state(
+                    flow_summary=flow_summary,
+                    record=record,
+                    now=now,
                 )
             )
 
+        reached_any = any(execution.reached for execution in executions)
         state.executions = executions
         state.execution_section = DocsStateSection(
             status=STATE_STATUS_OK if reached_any else STATE_STATUS_UNAVAILABLE,
@@ -433,6 +512,185 @@ class LiveStateCollector:
         state.freshness = self._build_freshness(
             executions=executions,
             now=now,
+        )
+
+    def _read_record(
+        self,
+        flow: NamespacedDataFlowDefinition,
+        config: ConnectorConfig,
+        connectors: StateConnectorPool,
+        bulk_records: dict[str, dict[tuple[str, str], FlowExecutionRecord] | str],
+        history_start: datetime.datetime,
+    ) -> FlowExecutionRecord:
+        """Read one flow's executions, from the shared read when there is one."""
+        connector = connectors.get(
+            connection_name=config.connector,
+            pinned_profile_name=config.profile_name,
+        )
+        flow_key = (str(flow.namespace), flow.model.name)
+        if not isinstance(connector, SQLDataConnector):
+            return self._read_record_from_files(
+                flow=flow,
+                connector=StateBackendConnector(
+                    data_connector=connector,
+                    config=config,
+                ),
+            )
+
+        schema_name = config.params.get("schema_name") or connector.get_active_schema()
+        if schema_name is None:
+            raise StateConnectorUnavailableError(
+                "The state backend connection has no schema configured."
+            )
+        bulk_key = f"{config.connector}/{config.profile_name}/{schema_name}"
+        if bulk_key not in bulk_records:
+            try:
+                bulk_records[bulk_key] = ExecutionBackendReader(
+                    connector=connector,
+                    schema_name=schema_name,
+                ).read(
+                    runs_per_flow=self.runs_per_flow,
+                    started_since=history_start,
+                )
+            except Exception as error:  # noqa: BLE001 - reported on every flow it serves
+                bulk_records[bulk_key] = categorise_backend_error(error=error)
+        records = bulk_records[bulk_key]
+        if isinstance(records, str):
+            raise StateConnectorUnavailableError(records)
+        return records.get(flow_key, FlowExecutionRecord())
+
+    def _read_record_from_files(
+        self,
+        flow: NamespacedDataFlowDefinition,
+        connector: StateBackendConnector,
+    ) -> FlowExecutionRecord:
+        """Read one flow whose state backend is a file or object storage."""
+        with tempfile.TemporaryDirectory(prefix="nld-docs-state-") as local_state_dir:
+            manager = (
+                ExecutionStateManagerFactory().create_execution_backend_state_manager(
+                    state_backend_connector=connector,
+                    flow_namespace=str(flow.namespace),
+                    flow_name=flow.model.name,
+                    data_flow_definition=flow.model,
+                    local_state_dir=local_state_dir,
+                )
+            )
+            return read_record_from_manager(
+                manager=manager,
+                runs_per_flow=self.runs_per_flow,
+            )
+
+    def _build_execution_state(
+        self,
+        flow_summary: DocsFlowSummary,
+        record: FlowExecutionRecord,
+        now: datetime.datetime,
+    ) -> DocsFlowExecutionState:
+        """Reduce what the backend holds on a flow to what the page shows."""
+        latest = record.latest
+        if latest is None:
+            return DocsFlowExecutionState(
+                flow_id=flow_summary.node_id,
+                reached=True,
+                message=NO_EXECUTION_MESSAGE,
+            )
+
+        runs = [
+            self._build_run(
+                info=info,
+                record=record,
+                now=now,
+                is_latest=index == 0,
+            )
+            for index, info in enumerate(record.history)
+        ]
+        period_seconds = datetime.timedelta(days=DEFAULT_HISTORY_DAYS).total_seconds()
+        in_period = [
+            run
+            for run in runs
+            if (age := _age_seconds(moment=run.started_at, now=now)) is not None
+            and age <= period_seconds
+        ]
+        latest_run = (
+            runs[0]
+            if runs
+            else self._build_run(
+                info=latest,
+                record=record,
+                now=now,
+                is_latest=True,
+            )
+        )
+        # The watermarks describe the data the flow has delivered, so they come
+        # from the state a failed attempt leaves untouched.
+        last_success = record.last_success
+        delivered = last_success or latest
+        return DocsFlowExecutionState(
+            flow_id=flow_summary.node_id,
+            reached=True,
+            flow_uid=latest.flow_uid,
+            execution_status=latest.execution_status,
+            outcome=latest_run.outcome,
+            started_at=latest.started_at,
+            ended_at=latest.ended_at,
+            duration_seconds=latest_run.duration_seconds,
+            execution_error=latest_run.error,
+            requestor=latest.requestor,
+            data_load_strategy=latest.data_load_strategy,
+            pull_from=latest.pull_from,
+            pull_to=latest.pull_to,
+            source_extracted_at=delivered.source_extracted_at,
+            source_last_updated_at=delivered.source_last_updated_at,
+            previous_layer_last_updated_at=delivered.previous_layer_last_updated_at,
+            last_success_at=last_success.ended_at if last_success is not None else None,
+            rows_read=latest_run.rows_read,
+            rows_written=latest_run.rows_written,
+            rows_in_error=latest_run.rows_in_error,
+            steps=[
+                step.model_dump(
+                    mode="json",
+                    exclude={"query", "flow_uid"},
+                    exclude_none=True,
+                )
+                for step in latest.steps or []
+            ],
+            history=in_period,
+            history_truncated=(
+                len(record.history) >= self.runs_per_flow
+                and len(in_period) == len(runs)
+            ),
+        )
+
+    @staticmethod
+    def _build_run(
+        info: FlowExecutionInfo,
+        record: FlowExecutionRecord,
+        now: datetime.datetime,
+        is_latest: bool,
+    ) -> DocsFlowRun:
+        """Summarise one execution with the counters of its steps."""
+        metrics = record.metrics.get(info.flow_uid)
+        return DocsFlowRun(
+            flow_uid=info.flow_uid,
+            outcome=classify_run_outcome(
+                info=info,
+                now=now,
+                is_latest=is_latest,
+            ),
+            started_at=info.started_at,
+            ended_at=info.ended_at,
+            duration_seconds=_duration_seconds(info=info),
+            data_load_strategy=info.data_load_strategy,
+            rows_read=metrics.rows_read if metrics is not None else None,
+            rows_written=metrics.rows_written if metrics is not None else None,
+            rows_in_error=metrics.rows_in_error if metrics is not None else None,
+            error=_shorten(text=info.execution_error),
+            pull_from=info.pull_from,
+            pull_to=info.pull_to,
+            previous_layer_last_updated_at=info.previous_layer_last_updated_at,
+            source_extracted_at=info.source_extracted_at,
+            period_key=info.period_key,
+            scheduled_at=info.scheduled_at,
         )
 
     def _build_sla(
@@ -461,11 +719,7 @@ class LiveStateCollector:
                     execution.execution_status if execution is not None else None
                 )
                 last_success = (
-                    execution.ended_at
-                    if execution is not None
-                    and last_status is not None
-                    and last_status.upper() in EXECUTION_SUCCESS_STATUSES
-                    else None
+                    execution.last_success_at if execution is not None else None
                 )
                 age = _age_seconds(
                     moment=last_success,
@@ -481,10 +735,14 @@ class LiveStateCollector:
                         last_success_at=last_success,
                         last_status=last_status,
                         age_seconds=age,
-                        status=self._sla_status(
-                            expected=expected,
-                            age=age,
-                            execution=execution,
+                        status=(
+                            self._sla_status(
+                                expected=expected,
+                                age=age,
+                                execution=execution,
+                            )
+                            if schedule.enabled
+                            else SLA_STATUS_PAUSED
                         ),
                     )
                 )
@@ -505,13 +763,10 @@ class LiveStateCollector:
         """
         if execution is None or not execution.reached:
             return SLA_STATUS_UNKNOWN
-        status = (execution.execution_status or "").upper()
-        if not status:
+        if execution.outcome is None:
             return SLA_STATUS_NEVER_RUN
-        if status == FlowExecStatus.FAILED.value:
-            return SLA_STATUS_FAILED
-        if status == FlowExecStatus.ON_GOING.value:
-            return SLA_STATUS_RUNNING
+        if execution.outcome in _SLA_STATUS_BY_OUTCOME:
+            return _SLA_STATUS_BY_OUTCOME[execution.outcome]
         if age is None or expected is None:
             return SLA_STATUS_UNKNOWN
         if age <= expected * SLA_TOLERANCE_RATIO:
@@ -523,7 +778,11 @@ class LiveStateCollector:
         executions: list[DocsFlowExecutionState],
         now: datetime.datetime,
     ) -> list[DocsStructureFreshnessState]:
-        """Derive each target structure's data age from its producing flow."""
+        """Derive each target structure's data age from its producing flow.
+
+        Only a successful run delivers data, so without a timestamp on the
+        data itself the last success dates it, never the latest attempt.
+        """
         execution_by_flow = {execution.flow_id: execution for execution in executions}
         freshness: list[DocsStructureFreshnessState] = []
 
@@ -535,7 +794,7 @@ class LiveStateCollector:
                 last_updated = (
                     execution.source_last_updated_at
                     or execution.previous_layer_last_updated_at
-                    or execution.ended_at
+                    or execution.last_success_at
                 )
                 source = (
                     "source_last_updated_at"
@@ -543,7 +802,7 @@ class LiveStateCollector:
                     else (
                         "previous_layer_last_updated_at"
                         if execution.previous_layer_last_updated_at is not None
-                        else "ended_at"
+                        else "last_success_at"
                     )
                 )
                 freshness.append(

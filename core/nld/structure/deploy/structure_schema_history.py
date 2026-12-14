@@ -4,9 +4,11 @@ import hashlib
 import json
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from nld.connector.base.deploy_capabilities import (
     ConnectorDeployCapabilities,
+    deploys_primary_key_unique,
     normalize_comparable_data_type,
     normalize_comparable_type_size,
 )
@@ -28,6 +30,7 @@ class StructureSchemaSnapshotField(NldBaseModel):
     precision: int = 0
     nullable: bool = True
     default_value: str | int | None = None
+    masking_policy: str | None = None
 
     @classmethod
     def from_field(
@@ -35,6 +38,7 @@ class StructureSchemaSnapshotField(NldBaseModel):
         field: Field,
         in_primary_key: bool = False,
         capabilities: ConnectorDeployCapabilities | None = None,
+        masking_policy: str | None = None,
     ) -> StructureSchemaSnapshotField:
         """Build a snapshot field from a Structure Field.
 
@@ -50,7 +54,9 @@ class StructureSchemaSnapshotField(NldBaseModel):
         ``NUMERIC`` as ``NUMBER``), and a raw-spelling snapshot would
         hash a schema as changed when nothing physical changed. The
         size is stored in its comparable form too: Snowflake reads a
-        bare ``VARCHAR`` back as 16777216 characters.
+        bare ``VARCHAR`` back as 16777216 characters. ``masking_policy``
+        is the physical name of the policy protecting the column, None
+        when it has none.
         """
         length, precision = normalize_comparable_type_size(
             field.data_type,
@@ -68,6 +74,7 @@ class StructureSchemaSnapshotField(NldBaseModel):
             precision=precision,
             nullable=not (field.is_mandatory() or in_primary_key),
             default_value=field.default_value,
+            masking_policy=masking_policy,
         )
 
 
@@ -118,14 +125,17 @@ class StructureSchemaSnapshot(NldBaseModel):
         structure: Structure,
         namespace: str,
         capabilities: ConnectorDeployCapabilities | None = None,
+        masking_policies: dict[str, str] | None = None,
     ) -> StructureSchemaSnapshot:
         """Build a snapshot from a Structure with templates expanded.
 
         Uses get_all_fields() to include template-inherited fields
         in their correct order. ``capabilities`` carries the engine's
         comparable data type aliases so the snapshot hashes equal
-        across declared and read-back spellings.
+        across declared and read-back spellings. ``masking_policies``
+        maps the lower-case field name to the physical policy name.
         """
+        policies = masking_policies or {}
         all_fields = structure.get_all_fields()
         primary_key_field_names = {
             field.name for field in structure.get_primary_key_fields()
@@ -135,6 +145,7 @@ class StructureSchemaSnapshot(NldBaseModel):
                 field=field,
                 in_primary_key=field.name in primary_key_field_names,
                 capabilities=capabilities,
+                masking_policy=policies.get(field.name.lower()),
             )
             for field in all_fields
         ]
@@ -142,7 +153,9 @@ class StructureSchemaSnapshot(NldBaseModel):
             StructureSchemaSnapshotCharacterisation.from_characterisation(
                 characterisation=char,
             )
-            for char in structure.get_deployable_characterisations()
+            for char in structure.get_deployable_characterisations(
+                include_primary_key_unique=deploys_primary_key_unique(capabilities),
+            )
         ]
         return cls(
             structure_name=structure.name,
@@ -153,10 +166,22 @@ class StructureSchemaSnapshot(NldBaseModel):
             snapshot_timestamp=datetime.now(tz=UTC),
         )
 
+    def _dump_without_empty_masking(self) -> dict[str, Any]:
+        """Dump the snapshot, leaving out the masking key of unmasked fields.
+
+        A snapshot without masking serializes byte for byte as it did before
+        masking existed, so no deployed structure changes hash.
+        """
+        data = self.model_dump(mode="json")
+        for field_data in data["fields"]:
+            if field_data.get("masking_policy") is None:
+                field_data.pop("masking_policy", None)
+        return data
+
     def to_json(self) -> str:
         """Serialize the snapshot to a JSON string."""
         return json.dumps(
-            self.model_dump(mode="json"),
+            self._dump_without_empty_masking(),
             default=str,
         )
 
@@ -166,7 +191,7 @@ class StructureSchemaSnapshot(NldBaseModel):
         Excludes snapshot_timestamp since it changes on every call
         and would prevent deterministic hash comparison.
         """
-        data = self.model_dump(mode="json")
+        data = self._dump_without_empty_masking()
         data.pop("snapshot_timestamp", None)
         return json.dumps(
             data,

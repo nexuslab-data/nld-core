@@ -1,7 +1,5 @@
 from typing import Any, ClassVar
 
-from sqlglot import exp
-
 from nld.connector.base.connector import SQLDataConnector
 from nld.flow.definition import DataFlowDefinition, NamespacedDataFlowDefinition
 from nld.flow.execution.decorator import track_flow_step
@@ -29,6 +27,7 @@ from nld.task.context.context import NldExecutionContext
 from nld.utils import resolve_variables
 from nld.utils.datetime_util import get_current_datetime
 from nld.utils.jinja_utils import render_template
+from nld.utils.sqlglot.utils import SqlExpr
 
 from .sql_write_strategy import SQLWriteStrategy, get_write_strategy
 
@@ -61,6 +60,10 @@ class SQLFlowTask(DataFlowTask):
     When the flow definition declares an ``incremental`` strategy, the
     incremental logic is resolved dynamically and the SQL query is
     automatically filtered based on the loading strategy.
+
+    The target table is written in the schema ``nld structure deploy``
+    creates the target structure in, unless a ``target_schema`` parameter
+    overrides it (see ``DataFlowTask._resolve_sql_target_schema``).
     """
 
     _INCREMENTAL_LOGIC: ClassVar[FlowIncrementalLogic[Any] | None] = (
@@ -86,7 +89,10 @@ class SQLFlowTask(DataFlowTask):
         self.namespaced_data_flow_definition: NamespacedDataFlowDefinition
         self.data_flow_definition: DataFlowDefinition
         self.target_connector = target_connector
-        self.target_schema = self._resolve_target_schema(target_schema)
+        self.target_schema = self._resolve_sql_target_schema(
+            target_connector=target_connector,
+            target_schema=target_schema,
+        )
 
     def run_flow(self) -> None:
         """Execute the SQL flow using the configured write strategy."""
@@ -236,7 +242,7 @@ class SQLFlowTask(DataFlowTask):
     def _resolve_target_scope_condition(
         self,
         target_structure: Structure | None,
-    ) -> exp.Expression | None:
+    ) -> SqlExpr | None:
         """Return the target rows owned by the run, as an SQL condition."""
         if not self._is_target_scoped():
             return None
@@ -537,29 +543,6 @@ class SQLFlowTask(DataFlowTask):
                 f"'{flow_definition.name}'"
             )
         return flow_definition.resolve_target_structure()
-
-    def _resolve_target_schema(self, target_schema: str | None) -> str:
-        """Resolve the target schema from parameter or connector credentials."""
-        if target_schema is not None:
-            return target_schema
-
-        credentials = self.target_connector.connection_wrapper.credentials
-        connector_schema: str | None = getattr(credentials, "schema_name", None)
-        if connector_schema is not None:
-            return connector_schema
-
-        # BigQuery credentials historically use ``dataset_id`` as the
-        # schema name. Fall back to it so a connection configured with
-        # only ``dataset_id`` works in SQL flows, matching what the
-        # connector and backend mixin already do.
-        dataset_id: str | None = getattr(credentials, "dataset_id", None)
-        if dataset_id is not None:
-            return dataset_id
-
-        raise ValueError(
-            "No target_schema specified and the connector credentials "
-            "do not provide a schema_name."
-        )
 
     def _resolve_sql_query(self) -> str:
         """Resolve the SQL query from file or auto-rendering.

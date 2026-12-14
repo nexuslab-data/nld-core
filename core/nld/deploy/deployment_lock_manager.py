@@ -6,6 +6,7 @@ from typing import Any, cast
 from pydantic import Field
 
 from nld.connector.base.connector import SQLDataConnector
+from nld.deploy.ensured_backend_tables import EnsuredBackendTables
 from nld.exceptions import NldRuntimeException
 from nld.logging.logger import NldLoggable
 from nld.pydantic.base_model import NldBaseModel
@@ -48,17 +49,24 @@ class DeploymentLockManager(NldLoggable):
     def __init__(
         self,
         connector: SQLDataConnector[Any],
+        ensured_backend_tables: EnsuredBackendTables | None = None,
     ) -> None:
         super().__init__()
         self._connector = connector
         self._model_manager = connector.get_model_manager()
+        self._ensured_backend_tables = (
+            ensured_backend_tables
+            if ensured_backend_tables is not None
+            else EnsuredBackendTables()
+        )
 
     def ensure_table(
         self,
         metadata_schema: str,
     ) -> None:
         """Create the lock table if it does not exist."""
-        self._model_manager.create_table(
+        self._ensured_backend_tables.ensure_table(
+            connector=self._connector,
             model_class=DeploymentLockRow,
             schema_name=metadata_schema,
             table_name=NLD_DEPLOYMENT_LOCK_TABLE,
@@ -93,21 +101,49 @@ class DeploymentLockManager(NldLoggable):
         if not lock_keys:
             return
         acquired_at = get_current_datetime()
-        for lock_key in sorted(set(lock_keys)):
-            self._model_manager.insert_model(
-                model=DeploymentLockRow(
-                    lock_key=lock_key,
-                    holder_id=holder_id,
-                    acquired_at=acquired_at,
-                    command=command,
-                    scope=scope,
-                ),
-                schema_name=metadata_schema,
-                table_name=NLD_DEPLOYMENT_LOCK_TABLE,
+        try:
+            for lock_key in sorted(set(lock_keys)):
+                self._model_manager.insert_model(
+                    model=DeploymentLockRow(
+                        lock_key=lock_key,
+                        holder_id=holder_id,
+                        acquired_at=acquired_at,
+                        command=command,
+                        scope=scope,
+                    ),
+                    schema_name=metadata_schema,
+                    table_name=NLD_DEPLOYMENT_LOCK_TABLE,
+                )
+            locks = self.get_locks(metadata_schema=metadata_schema)
+        except Exception:
+            # Claims left behind would block every later deploy of these
+            # targets until someone runs the unlock command.
+            self._release_after_failure(
+                metadata_schema=metadata_schema,
+                lock_keys=lock_keys,
+                holder_id=holder_id,
+            )
+            raise
+
+        # A claim missing from the read-back means the lock is not held,
+        # whatever the write reported: two deploys would then apply.
+        claimed_keys = {lock.lock_key for lock in locks if lock.holder_id == holder_id}
+        unclaimed_keys = sorted(set(lock_keys) - claimed_keys)
+        if unclaimed_keys:
+            self._release_after_failure(
+                metadata_schema=metadata_schema,
+                lock_keys=lock_keys,
+                holder_id=holder_id,
+            )
+            raise NldRuntimeException(
+                f"The deploy lock claims of deployment {holder_id} on "
+                f"{', '.join(unclaimed_keys)} are missing from "
+                f"{metadata_schema}.{NLD_DEPLOYMENT_LOCK_TABLE} after being "
+                "written, so the lock is not held."
             )
 
         holders = self._find_holders(
-            locks=self.get_locks(metadata_schema=metadata_schema),
+            locks=locks,
             lock_keys=lock_keys,
         )
         blocking = [
@@ -116,8 +152,9 @@ class DeploymentLockManager(NldLoggable):
         if not blocking:
             return
 
-        self.release(
+        self._release_after_failure(
             metadata_schema=metadata_schema,
+            lock_keys=lock_keys,
             holder_id=holder_id,
         )
         details = "; ".join(
@@ -138,9 +175,14 @@ class DeploymentLockManager(NldLoggable):
         holder_id: str,
     ) -> None:
         """Remove every claim of one deploy."""
-        self._connector.delete_from(
+        result = self._connector.delete_from(
             table_path=f"{metadata_schema}.{NLD_DEPLOYMENT_LOCK_TABLE}",
             where_conditions={"holder_id": holder_id},
+        )
+        result.raise_on_error(
+            f"Releasing the deploy lock claims of deployment {holder_id} "
+            "failed: later deploys of its targets are refused until "
+            "'nld deploy unlock' releases them",
         )
 
     def release_targets(
@@ -159,11 +201,39 @@ class DeploymentLockManager(NldLoggable):
             if lock.lock_key in lock_keys
         ]
         for lock_key in sorted(set(lock_keys)):
-            self._connector.delete_from(
+            result = self._connector.delete_from(
                 table_path=f"{metadata_schema}.{NLD_DEPLOYMENT_LOCK_TABLE}",
                 where_conditions={"lock_key": lock_key},
             )
+            result.raise_on_error(f"Releasing the deploy lock on '{lock_key}' failed")
         return released
+
+    def _release_after_failure(
+        self,
+        metadata_schema: str,
+        lock_keys: list[str],
+        holder_id: str,
+    ) -> None:
+        """Release the claims of a failing deploy, keeping its own error.
+
+        The error that stopped the deploy says what went wrong; a release
+        failing on top of it is only logged, with the command that frees
+        the targets.
+        """
+        try:
+            self.release(
+                metadata_schema=metadata_schema,
+                holder_id=holder_id,
+            )
+        except Exception as ex:
+            unlock_targets = " ".join(
+                f"--target {lock_key}" for lock_key in sorted(set(lock_keys))
+            )
+            self.log_warn(
+                f"The deploy lock claims of deployment {holder_id} could not be "
+                f"released ({ex}). Release them with: "
+                f"nld deploy unlock {unlock_targets}"
+            )
 
     @contextmanager
     def hold(
@@ -195,11 +265,17 @@ class DeploymentLockManager(NldLoggable):
         )
         try:
             yield
-        finally:
-            self.release(
+        except BaseException:
+            self._release_after_failure(
                 metadata_schema=metadata_schema,
+                lock_keys=lock_keys,
                 holder_id=holder_id,
             )
+            raise
+        self.release(
+            metadata_schema=metadata_schema,
+            holder_id=holder_id,
+        )
 
     @staticmethod
     def _find_holders(

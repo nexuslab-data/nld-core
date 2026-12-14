@@ -1,7 +1,7 @@
-from enum import Enum
+from enum import StrEnum
 
 
-class StructureModelCardinality(str, Enum):
+class StructureModelCardinality(StrEnum):
     """Cardinality of a relationship between two structures."""
 
     MANY_TO_MANY = "many_to_many"
