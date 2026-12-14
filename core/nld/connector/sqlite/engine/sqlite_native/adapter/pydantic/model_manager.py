@@ -335,7 +335,36 @@ class NldBaseModelSQLiteManager(NldBaseModelManager):
                 raise TypeError(f"limit must be int, got {type(limit).__name__}")
             query_str += f" LIMIT {literal_value(limit, dialect=SQLITE_DIALECT)}"
 
-        result = self.connector.execute_query(query_str)
+        return self.read_models_from_query(
+            model_class=model_class,
+            query=query_str,
+        )
+
+    def get_table_reference(
+        self,
+        schema_name: str,
+        table_name: str,
+    ) -> str:
+        """Render the table in SQLite's single namespace."""
+        return self._table_reference(table_name)
+
+    def render_sql_literal(
+        self,
+        value: Any,
+    ) -> str:
+        """Render a SQLite literal, prepared the way it is stored."""
+        return literal_value(
+            self._prepare_value(value),
+            dialect=SQLITE_DIALECT,
+        )
+
+    def read_models_from_query(
+        self,
+        model_class: type[NldBaseModel],
+        query: str,
+    ) -> list[NldBaseModel]:
+        """Read model instances from the rows a SELECT returns."""
+        result = self.connector.execute_query(query)
         return [
             model_class.model_validate(
                 self._restore_record(

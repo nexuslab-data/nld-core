@@ -79,8 +79,10 @@ class PostgreSQLStructureDiffDDLStatementBuilder(BaseStructureDiffDDLStatementBu
         self,
         structure: Structure,
         schema_name: str,
+        masking_policies: dict[str, str] | None = None,
     ) -> list[DDLStatement]:
         """Generate a CREATE TABLE statement."""
+        self._refuse_masking_policies(masking_policies=masking_policies)
         columns = [
             (
                 field.name,

@@ -11,9 +11,9 @@ class AuditTarget(NldBaseModel):
 
     Example YAML:
         environment: prd
-        connection: postgresql_clh
+        connection: postgresql_dwh
         connector_type: postgresql
-        database: nld_isis_clh
+        database: nld_dwh
         schema: acquisition_web_hr
         table: raw_web_hr_wttj_jobs
     """

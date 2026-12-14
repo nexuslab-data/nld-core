@@ -1,7 +1,16 @@
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlglot import exp, parse_one
 from sqlglot.errors import ParseError
+
+if TYPE_CHECKING:
+    from sqlglot.expressions import Expr
+
+    type SqlExpr = Expr
+else:
+    # sqlglot 30 made ``Expr`` the base of ``Expression`` and of every typed
+    # parse result; 26-29 have no ``Expr``, where ``Expression`` is the base.
+    SqlExpr = exp.Expression
 
 POSTGRES_DIALECT = "postgres"
 SNOWFLAKE_DIALECT = "snowflake"
@@ -10,7 +19,7 @@ SNOWFLAKE_DIALECT = "snowflake"
 def _safe_parse_one(
     query: str,
     dialect: str | None = None,
-) -> exp.Expression | None:
+) -> SqlExpr | None:
     """Parse a single SQL statement, returning None when it cannot be parsed."""
     try:
         return parse_one(query, dialect=dialect)
@@ -49,7 +58,7 @@ def get_query_statement_type(
 
 
 def find_table_reference(
-    parsed: exp.Expression,
+    parsed: SqlExpr,
     table_name: str,
     database_name: str | None = None,
 ) -> exp.Table | None:
@@ -70,7 +79,7 @@ def find_table_reference(
 
 
 def find_table_references(
-    parsed: exp.Expression,
+    parsed: SqlExpr,
     table_name: str,
     database_name: str | None = None,
 ) -> list[exp.Table]:
@@ -143,6 +152,24 @@ def quoted_table(
         this=exp.to_identifier(table, quoted=True),
         db=exp.to_identifier(schema, quoted=True),
     )
+
+
+def drop_expression(
+    kind: str,
+    table: exp.Table,
+    **flags: Any,
+) -> exp.Drop:
+    """Build a sqlglot Drop node for one table-like object.
+
+    sqlglot 30 renamed the dropped-object argument of ``exp.Drop`` from
+    ``this`` to ``tables`` (a list, for multi-object drops); 26-29 only
+    know ``this``. The argument matching the installed release is used so
+    the generated statement is identical on both.
+    """
+    target: dict[str, Any] = (
+        {"tables": [table]} if "tables" in exp.Drop.arg_types else {"this": table}
+    )
+    return exp.Drop(kind=kind, **target, **flags)
 
 
 def quote_identifier(

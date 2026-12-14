@@ -4,9 +4,10 @@ import os
 from enum import StrEnum
 from typing import Any, cast
 
-import jinja2
 import pandas as pd
 import sqlglot
+from jinja2 import StrictUndefined
+from jinja2.sandbox import SandboxedEnvironment
 from pydantic import Field, PrivateAttr
 from sqlglot import exp
 
@@ -77,6 +78,9 @@ _DROP_KIND_TO_OPERATION: dict[str, SQLOperationType] = {
 }
 
 
+_QUERY_TEMPLATE_ENVIRONMENT = SandboxedEnvironment(undefined=StrictUndefined)
+
+
 class QueryWrapper(NldBaseModel):
     query: str
     interpreted_query: str | None = None
@@ -85,7 +89,19 @@ class QueryWrapper(NldBaseModel):
     runtime_exception_message: str | None = None
 
     def update_interpreted_query(self) -> None:
-        self.interpreted_query = jinja2.Template(self.query).render(**self.params)
+        """Render the query as a template only when it comes with parameters.
+
+        The SQL nld assembles carries source values, stored state and live
+        catalog names. Rendering it would evaluate the template syntax these
+        strings contain, which runs code in the nld process. A query without
+        parameters is therefore sent to the engine exactly as it was built.
+        """
+        if not self.params:
+            self.interpreted_query = self.query
+            return
+        self.interpreted_query = _QUERY_TEMPLATE_ENVIRONMENT.from_string(
+            self.query,
+        ).render(**self.params)
 
     def get_interpreted_query(self) -> str:
         if self.interpreted_query is None:

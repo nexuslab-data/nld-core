@@ -6,6 +6,7 @@ import click
 from nld.cli.cli_events import CommandCompleted, CommandRuntimeError
 from nld.cli.cli_exceptions import ExceptionExit
 from nld.flow.execution import FlowExecutionInfo, FlowExecutionInfoWrapper
+from nld.flow.utils import FlowExecStatus
 from nld.logging import InfoEvent, WarnEvent, log_event_default
 from nld.task.context import NldExecutionContext
 
@@ -134,6 +135,75 @@ def _build_execution_summary(batch_info: FlowExecutionInfoWrapper) -> str:
     return "\n".join(lines)
 
 
+def _build_period_range_summary(batch_info: FlowExecutionInfoWrapper) -> str:
+    """Build the summary of a ``--period <from>..<to>`` run, one row per period.
+
+    A period is ``SUCCEEDED`` or ``WARNING`` when its run is in
+    ``flow_results``, ``FAILED`` with the error for the run that stopped the
+    range, and ``NOT RUN`` after it.
+    """
+    flow_id = batch_info.execution_order[0] if batch_info.execution_order else "-"
+    lines = [f"Period summary for flow '{flow_id}':", ""]
+    results_by_period = {
+        result.period_key: result
+        for result in batch_info.flow_results
+        if result.period_key is not None
+    }
+    failure = batch_info.failed_flows.get(flow_id)
+    is_failure_shown = False
+    ran_count = 0
+    failed_count = 0
+    rows: list[dict[str, str]] = []
+    for period_key in batch_info.period_keys:
+        result = results_by_period.get(period_key)
+        if result is not None:
+            ran_count += 1
+            status = (
+                "WARNING"
+                if result.execution_status == FlowExecStatus.SUCCEEDED_WITH_WARNING
+                else "SUCCEEDED"
+            )
+        elif failure is not None and not is_failure_shown:
+            is_failure_shown = True
+            failed_count += 1
+            status = f"FAILED ({failure.removeprefix(f'period {period_key}: ')})"
+        else:
+            status = "NOT RUN"
+        rows.append(
+            {
+                "Period": period_key,
+                "Status": status,
+                "Duration": _format_duration_cell(result=result),
+            },
+        )
+
+    column_names = ["Period", "Status", "Duration"]
+    widths = {
+        column: max(
+            len(column),
+            *(len(row[column]) for row in rows),
+        )
+        for column in column_names
+    }
+    header_cells = [_pad_cell(column, width=widths[column]) for column in column_names]
+    lines.append("  " + "  ".join(header_cells))
+    lines.append("  " + "  ".join("─" * widths[column] for column in column_names))
+    for row in rows:
+        cells = [
+            _pad_cell(row[column], width=widths[column], column=column)
+            for column in column_names
+        ]
+        lines.append("  " + "  ".join(cells))
+
+    lines.append("")
+    not_run_count = len(batch_info.period_keys) - ran_count - failed_count
+    lines.append(
+        f"  Periods: {len(batch_info.period_keys)} | Ran: {ran_count} | "
+        f"Failed: {failed_count} | Not run: {not_run_count}"
+    )
+    return "\n".join(lines)
+
+
 def _pad_cell(value: str, width: int, column: str | None = None) -> str:
     """Left-pad numeric columns, left-align textual ones."""
     if column in _NUMERIC_COLUMNS:
@@ -224,13 +294,18 @@ def _handle_execution_result(batch_info: FlowExecutionInfoWrapper) -> None:
     """Log the batch summary and raise ExceptionExit if any flow failed.
 
     The summary table is suppressed for single-flow runs since the
-    per-flow log already contains everything it would show.
+    per-flow log already contains everything it would show. A
+    ``--period`` range gets one row per period instead.
     """
-    should_render_summary = batch_info.total_flows > 1
+    is_period_range = len(batch_info.period_keys) > 1
+    should_render_summary = batch_info.total_flows > 1 or is_period_range
+    build_summary = (
+        _build_period_range_summary if is_period_range else _build_execution_summary
+    )
 
     if batch_info.failed_flows:
         if should_render_summary:
-            summary = _build_execution_summary(batch_info=batch_info)
+            summary = build_summary(batch_info)
             log_event_default(BatchFlowSummaryWarning(summary=summary))
         raise ExceptionExit(
             RuntimeError(
@@ -239,7 +314,7 @@ def _handle_execution_result(batch_info: FlowExecutionInfoWrapper) -> None:
         )
 
     if should_render_summary:
-        summary = _build_execution_summary(batch_info=batch_info)
+        summary = build_summary(batch_info)
         log_event_default(BatchFlowSummaryCompleted(summary=summary))
 
 

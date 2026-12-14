@@ -215,16 +215,20 @@ class FlowAlertingService(NldMixIn):
 
         A transport that fails is logged and skipped: losing an alert must
         never fail the run, and the outcome line still tells the scheduler
-        whether anyone was told.
+        whether anyone was told. The logged reason has the transport's
+        secrets masked, and no traceback is logged.
         """
         delivered: list[str] = []
         for transport in self._transports:
             try:
                 transport.send(alert=alert)
             except Exception as ex:
+                # The built-in transports already keep their secrets out of
+                # the error; masking again covers a custom transport's text.
+                reason = transport.mask_secrets(text=str(ex))
                 self.log_warn(
                     f"Alert could not be delivered through '{transport.name}' "
-                    f"({alert.level.value}): {ex}"
+                    f"({alert.level.value}): {reason}"
                 )
                 continue
             delivered.append(transport.name)

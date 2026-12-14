@@ -70,6 +70,23 @@ class NldBaseModelSnowflakeManager(NldBaseModelManager):
         prepared = self._prepare_value(value)
         return literal_value(prepared, dialect=SNOWFLAKE_DIALECT)
 
+    def _execute_write(
+        self,
+        query: str,
+        statement: str,
+        model: NldBaseModel,
+        table_ref: str,
+    ) -> None:
+        """Run a metadata write and raise when Snowflake rejected it."""
+        result = self.connector.execute_query(query)
+        # The connector reports a rejected statement as an ERROR result.
+        # The deploy lock, the applied change log and the incremental
+        # state take a returned write as stored, so it must raise here.
+        result.raise_on_error(
+            f"Snowflake {statement} of {model.__class__.__name__} "
+            f"in {table_ref} failed",
+        )
+
     def insert_model(
         self,
         model: NldBaseModel,
@@ -100,7 +117,12 @@ class NldBaseModelSnowflakeManager(NldBaseModelManager):
         vals = ", ".join(value_strings)
 
         insert_query = f"INSERT INTO {table_ref} ({cols}) VALUES ({vals})"
-        self.connector.execute_query(insert_query)
+        self._execute_write(
+            query=insert_query,
+            statement="INSERT",
+            model=model,
+            table_ref=table_ref,
+        )
 
     def update_model(
         self,
@@ -149,7 +171,12 @@ class NldBaseModelSnowflakeManager(NldBaseModelManager):
             table_name,
         )
         update_query = f"UPDATE {table_ref} SET {set_clause} WHERE {where_clause}"
-        self.connector.execute_query(update_query)
+        self._execute_write(
+            query=update_query,
+            statement="UPDATE",
+            model=model,
+            table_ref=table_ref,
+        )
 
     def upsert_model(
         self,
@@ -247,7 +274,12 @@ class NldBaseModelSnowflakeManager(NldBaseModelManager):
             f"{matched_clause}"
             f"WHEN NOT MATCHED THEN INSERT ({insert_cols}) VALUES ({insert_vals})"
         )
-        self.connector.execute_query(merge_query)
+        self._execute_write(
+            query=merge_query,
+            statement="MERGE",
+            model=model,
+            table_ref=table_ref,
+        )
 
     def read_model(
         self,
@@ -323,9 +355,44 @@ class NldBaseModelSnowflakeManager(NldBaseModelManager):
         if limit is not None:
             query_str += f" LIMIT {literal_value(limit, dialect=SNOWFLAKE_DIALECT)}"
 
-        result = self.connector.execute_query(query_str)
+        return self.read_models_from_query(
+            model_class=model_class,
+            query=query_str,
+        )
+
+    def get_table_reference(
+        self,
+        schema_name: str,
+        table_name: str,
+    ) -> str:
+        """Render an unquoted Snowflake table reference."""
+        return _sf_table_ref(
+            schema_name,
+            table_name,
+        )
+
+    def render_sql_literal(
+        self,
+        value: Any,
+    ) -> str:
+        """Render a Snowflake literal, prepared the way it is stored."""
+        return self._to_sql_literal(value)
+
+    def read_models_from_query(
+        self,
+        model_class: type[NldBaseModel],
+        query: str,
+    ) -> list[NldBaseModel]:
+        """Read model instances from the rows a SELECT returns."""
+        result = self.connector.execute_query(query)
         if result.failed():
-            return []
+            # The deploy lock, the drift gate and the incremental state all
+            # read "no rows" as "nothing recorded yet", so a failed read must
+            # never look like an empty table.
+            raise RuntimeError(
+                f"read_models query failed for {model_class.__name__}: "
+                f"{result.get_error_message()}"
+            )
 
         # Use the raw records helper rather than the pandas DataFrame view:
         # pandas promotes NULLs in numeric/timestamp columns to NaN (a float),

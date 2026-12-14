@@ -1,9 +1,16 @@
+from nld.structure.field.field_sensitivity import SENSITIVE_MARKER
+
 from .structure_audit import StructureAudit
 
 
 def _fmt(value: object) -> str:
     """Render a scalar for a markdown table cell (empty string for None)."""
     return "" if value is None else str(value)
+
+
+def _column_label(name: str, sensitive: bool) -> str:
+    """Append the sensitive marker to a column name when it is sensitive."""
+    return f"{name} {SENSITIVE_MARKER}" if sensitive else name
 
 
 def render_audit_to_markdown(audit: StructureAudit) -> str:
@@ -76,12 +83,16 @@ def render_audit_to_markdown(audit: StructureAudit) -> str:
         cov = column.coverage
         pct = "" if cov.pct is None else f"{cov.pct}%"
         lines.append(
-            f"| {column.name} | {_fmt(column.data_type)} "
+            f"| {_column_label(name=column.name, sensitive=column.sensitive)} "
+            f"| {_fmt(column.data_type)} "
             f"| {'yes' if column.nullable else 'no'} "
             f"| {'yes' if column.primary_key else ''} "
             f"| {_fmt(cov.non_null)} | {pct} | {_fmt(cov.distinct)} "
             f"| {_fmt(cov.min)} | {_fmt(cov.max)} | {_fmt(column.notes)} |"
         )
+    if any(column.sensitive for column in audit.get_columns()):
+        lines.append("")
+        lines.append(f"{SENSITIVE_MARKER} sensitive column: its values are masked")
     lines.append("")
 
     columns_with_distribution = audit.get_columns_with_distribution()
@@ -91,7 +102,7 @@ def render_audit_to_markdown(audit: StructureAudit) -> str:
         for column in columns_with_distribution:
             distribution = column.distribution
             assert distribution is not None
-            heading = column.name
+            heading = _column_label(name=column.name, sensitive=column.sensitive)
             if distribution.truncated:
                 heading = f"{heading} (top {distribution.top_n})"
             lines.append(f"### {heading}")

@@ -8,6 +8,7 @@ if TYPE_CHECKING:
 from nld.connector.snowflake.service.deploy_capabilities import (
     SNOWFLAKE_DEPLOY_CAPABILITIES,
 )
+from nld.structure import MASKED_VALUE
 from nld.structure.deploy.structure_diff import (
     CharacterisationDiff,
     DiffAction,
@@ -22,6 +23,58 @@ from nld.structure.structure.structure import Structure
 from nld.structure.structure.structure_characterisation_def import (
     StructureCharacterisationDefinitionNames,
 )
+
+# A Snowflake masking policy is typed: one policy covers one family of
+# column types (the precision or length of the column does not matter), so
+# nld creates one policy per declared policy and family.
+SNOWFLAKE_MASKING_POLICY_TYPE_FAMILIES: dict[str, str] = {
+    "ARRAY": "ARRAY",
+    "BIGINT": "NUMBER",
+    "BINARY": "BINARY",
+    "BOOLEAN": "BOOLEAN",
+    "BYTEINT": "NUMBER",
+    "CHAR": "VARCHAR",
+    "CHARACTER": "VARCHAR",
+    "CHARACTER VARYING": "VARCHAR",
+    "DATE": "DATE",
+    "DATETIME": "TIMESTAMP_NTZ",
+    "DEC": "NUMBER",
+    "DECIMAL": "NUMBER",
+    "DOUBLE": "FLOAT",
+    "DOUBLE PRECISION": "FLOAT",
+    "FLOAT": "FLOAT",
+    "FLOAT4": "FLOAT",
+    "FLOAT8": "FLOAT",
+    "INT": "NUMBER",
+    "INTEGER": "NUMBER",
+    "NCHAR": "VARCHAR",
+    "NUMBER": "NUMBER",
+    "NUMERIC": "NUMBER",
+    "NVARCHAR": "VARCHAR",
+    "NVARCHAR2": "VARCHAR",
+    "OBJECT": "OBJECT",
+    "REAL": "FLOAT",
+    "SMALLINT": "NUMBER",
+    "STRING": "VARCHAR",
+    "TEXT": "VARCHAR",
+    "TIME": "TIME",
+    "TIMESTAMP": "TIMESTAMP_NTZ",
+    "TIMESTAMP WITHOUT TIME ZONE": "TIMESTAMP_NTZ",
+    "TIMESTAMP WITH LOCAL TIME ZONE": "TIMESTAMP_LTZ",
+    "TIMESTAMP WITH TIME ZONE": "TIMESTAMP_TZ",
+    "TIMESTAMPLTZ": "TIMESTAMP_LTZ",
+    "TIMESTAMPNTZ": "TIMESTAMP_NTZ",
+    "TIMESTAMPTZ": "TIMESTAMP_TZ",
+    "TIMESTAMP_LTZ": "TIMESTAMP_LTZ",
+    "TIMESTAMP_NTZ": "TIMESTAMP_NTZ",
+    "TIMESTAMP_TZ": "TIMESTAMP_TZ",
+    "TINYINT": "NUMBER",
+    "VARBINARY": "BINARY",
+    "VARCHAR": "VARCHAR",
+    "VARIANT": "VARIANT",
+}
+
+MASKING_POLICY_NAME_PREFIX = "nld_mask_"
 
 
 class SnowflakeStructureDiffDDLStatementBuilder(BaseStructureDiffDDLStatementBuilder):
@@ -41,7 +94,9 @@ class SnowflakeStructureDiffDDLStatementBuilder(BaseStructureDiffDDLStatementBui
         self,
         structure: Structure,
         schema_name: str,
+        masking_policies: dict[str, str] | None = None,
     ) -> list[DDLStatement]:
+        policies = masking_policies or {}
         columns = [
             (
                 field.name,
@@ -70,6 +125,12 @@ class SnowflakeStructureDiffDDLStatementBuilder(BaseStructureDiffDDLStatementBui
             primary_key_fields=primary_key_fields,
             primary_key_name=primary_key_name,
             column_defaults=column_defaults or None,
+            column_masking_policies={
+                field.name: f"{schema_name}.{policies[field.name.lower()]}"
+                for field in structure.get_all_fields()
+                if field.name.lower() in policies
+            }
+            or None,
         )
 
         table_path = f"{schema_name}.{structure.name}"
@@ -80,7 +141,11 @@ class SnowflakeStructureDiffDDLStatementBuilder(BaseStructureDiffDDLStatementBui
             )
         ]
 
-        for char in structure.get_deployable_characterisations():
+        for char in structure.get_deployable_characterisations(
+            include_primary_key_unique=(
+                SNOWFLAKE_DEPLOY_CAPABILITIES.unique_on_primary_key
+            ),
+        ):
             if char.characterisation == StructureCharacterisationDefinitionNames.UNIQUE:
                 statements.append(
                     DDLStatement(
@@ -140,6 +205,103 @@ class SnowflakeStructureDiffDDLStatementBuilder(BaseStructureDiffDDLStatementBui
             description=(f"Rename table {schema_name}.{from_name} to {to_name}"),
         )
 
+    def get_masking_policy_type_family(self, data_type: str) -> str | None:
+        """Return the masking policy family of a declared type, None if unsupported.
+
+        Example: ``VARCHAR(100)`` and ``CHAR(10)`` are ``VARCHAR``,
+        ``NUMBER(18,2)`` is ``NUMBER``, ``GEOGRAPHY`` is None.
+        """
+        base_type = data_type.upper().split("(")[0].strip()
+        return SNOWFLAKE_MASKING_POLICY_TYPE_FAMILIES.get(base_type)
+
+    def build_masking_policy_name(
+        self,
+        policy_name: str,
+        type_family: str,
+    ) -> str:
+        """Return ``nld_mask_<policy>__<family>``, lower-case and unquoted."""
+        return f"{MASKING_POLICY_NAME_PREFIX}{policy_name}__{type_family}".lower()
+
+    def build_masking_policy_body(
+        self,
+        type_family: str,
+        unmasked_roles: list[str],
+    ) -> str:
+        """Return the CASE body: clear for the listed roles, masked otherwise."""
+        roles = sorted({role.upper() for role in unmasked_roles})
+        condition = " OR ".join(f"IS_ROLE_IN_SESSION('{role}')" for role in roles)
+        masked_value = f"'{MASKED_VALUE}'" if type_family == "VARCHAR" else "NULL"
+        return f"CASE WHEN {condition} THEN val ELSE {masked_value} END"
+
+    def build_create_masking_policy_statement(
+        self,
+        schema_name: str,
+        policy_name: str,
+        type_family: str,
+        body: str,
+        comment: str,
+    ) -> DDLStatement:
+        """Create the policy when absent, an existing one is left as it is."""
+        escaped_comment = comment.replace("'", "''")
+        return DDLStatement(
+            sql=(
+                f"CREATE MASKING POLICY IF NOT EXISTS {schema_name}.{policy_name} "
+                f"AS (val {type_family}) RETURNS {type_family} -> {body} "
+                f"COMMENT = '{escaped_comment}'"
+            ),
+            description=f"Create masking policy {schema_name}.{policy_name}",
+        )
+
+    def build_alter_masking_policy_body_statement(
+        self,
+        schema_name: str,
+        policy_name: str,
+        body: str,
+    ) -> DDLStatement:
+        """Replace the body of a policy, applied at once to its columns."""
+        return DDLStatement(
+            sql=(
+                f"ALTER MASKING POLICY {schema_name}.{policy_name} SET BODY -> {body}"
+            ),
+            description=f"Update masking policy body {schema_name}.{policy_name}",
+        )
+
+    def build_set_masking_policy_statement(
+        self,
+        schema_name: str,
+        table_name: str,
+        column_name: str,
+        policy_name: str,
+    ) -> DDLStatement:
+        """Attach a policy to a column, never with FORCE."""
+        return DDLStatement(
+            sql=(
+                f"ALTER TABLE {schema_name}.{table_name} MODIFY COLUMN "
+                f"{column_name} SET MASKING POLICY {schema_name}.{policy_name}"
+            ),
+            description=(
+                f"Attach masking policy {policy_name} to "
+                f"{schema_name}.{table_name}.{column_name}"
+            ),
+        )
+
+    def build_unset_masking_policy_statement(
+        self,
+        schema_name: str,
+        table_name: str,
+        column_name: str,
+    ) -> DDLStatement:
+        """Detach the policy of a column."""
+        return DDLStatement(
+            sql=(
+                f"ALTER TABLE {schema_name}.{table_name} MODIFY COLUMN "
+                f"{column_name} UNSET MASKING POLICY"
+            ),
+            description=(
+                f"Detach the masking policy of {schema_name}.{table_name}.{column_name}"
+            ),
+        )
+
     def build_alter_statements(
         self,
         diff: StructureDiff,
@@ -173,6 +335,12 @@ class SnowflakeStructureDiffDDLStatementBuilder(BaseStructureDiffDDLStatementBui
                 )
             )
 
+        statements.extend(
+            self.build_masking_policy_alter_statements(
+                diff=diff,
+                schema_name=schema_name,
+            ),
+        )
         return statements
 
     def _generate_field_alter(

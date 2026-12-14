@@ -36,6 +36,7 @@ from .data_profiler import (
 from .deploy_capabilities import (
     ANSI_COMPARABLE_DATA_TYPE_ALIASES,
     ConnectorDeployCapabilities,
+    deploys_primary_key_unique,
     normalize_comparable_data_type,
     normalize_comparable_type_size,
 )
@@ -44,7 +45,9 @@ from .exceptions import (
     QueryExecutionException,
     UnavailableConnectionConfigException,
     UnavailableConnectionProfileException,
+    UnsafeEnvironmentVariableNameException,
 )
+from .masking_policy_state import LiveMaskingPolicy, MaskingPolicyState
 from .plugin import ConnectorPlugin
 from .query import (
     QueryExecResult,
@@ -78,9 +81,12 @@ __all__ = [
     "ConnectorDeployCapabilities",
     "ConnectorPlugin",
     "ConnectorStructureReader",
+    "LiveMaskingPolicy",
+    "MaskingPolicyState",
     "create_secrets_toml_from_credentials",
     "DataConnector",
     "DataTransformationOperation",
+    "deploys_primary_key_unique",
     "ProfiledColumn",
     "ProfiledDistribution",
     "ProfiledValue",
@@ -108,4 +114,5 @@ __all__ = [
     "TomlConnectionConfigSource",
     "UnavailableConnectionConfigException",
     "UnavailableConnectionProfileException",
+    "UnsafeEnvironmentVariableNameException",
 ]

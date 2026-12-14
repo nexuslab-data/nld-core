@@ -17,8 +17,9 @@ class SchedulingDependencyGraphTask(StandardTask):
 
     Like the flow dependency graph, but scoped to a single environment: only
     tasks active in that environment are included, nodes are annotated with
-    their trigger kind (and cron for schedule roots), and edges are trigger
-    preconditions (explicit or derived).
+    their trigger kind (and cron for schedule roots), their calendar in the
+    environment's scheduling timezone and their derived cadence, and edges
+    are trigger preconditions (explicit or derived).
     """
 
     init_params: ClassVar[list[str | ExecutionParameterDefinition]] = [
@@ -87,12 +88,14 @@ class SchedulingDependencyGraphTask(StandardTask):
 
     def run(self, **kwargs: Any) -> bool:
         """Resolve the scheduling graph for the environment and output it."""
-        environment = self.execution_context.project.environments.resolve_name(
+        environments = self.execution_context.project.environments
+        environment = environments.resolve_name(
             requested=self.environment,
         )
         graph = SchedulingResolver(
             environment=environment,
             registry=self.execution_context.entity_registry,
+            timezone=environments.get_scheduling_timezone(environment),
         ).resolve()
         graph = self._apply_lineage_filter(graph=graph)
 

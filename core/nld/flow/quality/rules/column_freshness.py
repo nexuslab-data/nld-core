@@ -57,10 +57,11 @@ class ColumnFreshnessRule(DataQualityRule):
         )
 
         if raw_observed is not None and observed is None:
+            displayed_raw = context.mask_value(column=column, value=raw_observed)
             return DataQualityCheckResult(
                 column=column,
                 message=(
-                    f"Maximum value '{raw_observed}' is not a timestamp; check skipped"
+                    f"Maximum value '{displayed_raw}' is not a timestamp; check skipped"
                 ),
                 observed=raw_observed,
                 rule=self.name,
@@ -70,15 +71,16 @@ class ColumnFreshnessRule(DataQualityRule):
             )
 
         is_valid = observed is not None and observed >= threshold
+        displayed = (
+            "(no rows)"
+            if observed is None
+            else context.mask_value(column=column, value=observed)
+        )
         # The column lives in the step name, so it is not repeated here.
         message = (
             None
             if is_valid
-            else (
-                f"Latest timestamp "
-                f"{observed if observed is not None else '(no rows)'} is "
-                f"older than {max_age_hours} hour(s)"
-            )
+            else f"Latest timestamp {displayed} is older than {max_age_hours} hour(s)"
         )
         return DataQualityCheckResult(
             column=column,

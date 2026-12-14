@@ -18,12 +18,14 @@ from .field_characterisation_catalog import (
 from .field_characterisation_definition import (
     FIELD_CHARACTERISATION_DEFINITIONS,
     FieldCharacterisationDefinition,
+    FieldCharacterisationDefinitionAttributesNames,
     FieldCharacterisationDefinitionNames,
     FieldCharacterisationDefinitions,
     NamespacedFieldCharacterisationDefinition,
 )
 from .field_data_type import FieldDataType
 from .field_format_adapter import NamespacedFieldFormatAdapter
+from .field_sensitivity import MASKED_VALUE, SENSITIVE_MARKER
 
 __all__ = [
     "CharacterisationValidationFinding",
@@ -32,6 +34,7 @@ __all__ = [
     "FieldCharacterisation",
     "FIELD_CHARACTERISATION_DEFINITIONS",
     "FieldCharacterisationDefinition",
+    "FieldCharacterisationDefinitionAttributesNames",
     "FieldCharacterisationDefinitionNames",
     "FieldCharacterisationDefinitions",
     "FieldDataType",
@@ -40,10 +43,12 @@ __all__ = [
     "FieldTemplateLineage",
     "FieldTemplateLineageRule",
     "FieldTemplateRelativePosition",
+    "MASKED_VALUE",
     "NamespacedField",
     "NamespacedFieldAdapter",
     "NamespacedFieldCharacterisationDefinition",
     "NamespacedFieldFormatAdapter",
     "NamespacedFieldTemplate",
+    "SENSITIVE_MARKER",
     "resolve_field_characterisation_definitions",
 ]

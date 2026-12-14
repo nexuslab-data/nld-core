@@ -1,5 +1,8 @@
 import datetime
 
+from pydantic import Field
+
+from nld.deploy import EnsuredBackendTables
 from nld.deploy.change_file_models import PendingChangeFile
 from nld.flow.deploy.flow_deploy_diff import FlowDeployAction, FlowHashChanges
 from nld.pydantic.base_model import NldBaseModel
@@ -66,6 +69,10 @@ class FlowChangeSet(NldBaseModel):
     Never persisted: the preview prints it and the executor applies
     it immediately. The DDL is always recomputed against the actual
     target when applying.
+
+    ``ensured_backend_tables`` hands the backend tables the planning
+    checked over to the executor, so that the run checks each one
+    once. It is never serialized.
     """
 
     changeset_id: str
@@ -75,6 +82,11 @@ class FlowChangeSet(NldBaseModel):
     structures: list[StructureChangeEntry] = []
     links: list[DeployLink] = []
     pending_change_files: list[PendingChangeFile] = []
+    ensured_backend_tables: EnsuredBackendTables = Field(
+        default_factory=EnsuredBackendTables,
+        exclude=True,
+        repr=False,
+    )
 
     def is_empty(self) -> bool:
         """Return True when the change set carries no change at all."""

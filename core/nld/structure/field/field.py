@@ -130,6 +130,9 @@ class FieldTemplate(NldNamedBaseModel):
     side here leaves Field fully built at import time, which the
     reference-resolution machinery requires when it inspects
     Field.model_fields before any validation happened.
+
+    FieldTemplate needs the same, so the end of this module rebuilds
+    it once Field is defined.
     """
 
     field: "Field" = PydanticField(description="Field definition for this template")
@@ -413,6 +416,12 @@ class Field(NldNamedBaseModel):
             FieldCharacterisationDefinitionNames.REC_SOURCE_LAST_UPDATE_TST
         )
 
+    def is_sensitive(self) -> bool:
+        """Whether the field, or one of its nested sub-fields, is sensitive."""
+        if self.has_characterisation(FieldCharacterisationDefinitionNames.SENSITIVE):
+            return True
+        return any(sub_field.is_sensitive() for sub_field in self.fields.values())
+
     # Sub-field methods
     def get_fields(self) -> dict[str, "Field"]:
         """Returns the sub-fields dictionary."""
@@ -451,3 +460,10 @@ class NamespacedField(NldNamespacedBaseModelWrapper[Field]):
 
 class NamespacedFieldTemplate(NldNamespacedBaseModelWrapper[FieldTemplate]):
     """FieldTemplate wrapped with namespace information."""
+
+
+# The reference resolver reads FieldTemplate.model_fields before any
+# validation happened, so the deferred "Field" annotation must be
+# resolved here: a ForwardRef would leave a template naming its field
+# by reference unresolved in a fresh process.
+FieldTemplate.model_rebuild()

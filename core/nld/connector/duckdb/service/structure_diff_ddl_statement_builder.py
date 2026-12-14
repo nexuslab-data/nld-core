@@ -39,8 +39,10 @@ class DuckDBStructureDiffDDLStatementBuilder(BaseStructureDiffDDLStatementBuilde
         self,
         structure: Structure,
         schema_name: str,
+        masking_policies: dict[str, str] | None = None,
     ) -> list[DDLStatement]:
         """Generate a CREATE TABLE statement."""
+        self._refuse_masking_policies(masking_policies=masking_policies)
         columns = [
             (
                 field.name,
@@ -147,13 +149,22 @@ class DuckDBStructureDiffDDLStatementBuilder(BaseStructureDiffDDLStatementBuilde
         statements: list[DDLStatement] = []
 
         if field_diff.action == DiffAction.ADD:
-            # DuckDB does not support ADD COLUMN with NOT NULL inline.
-            # Add the column as nullable first, then SET NOT NULL.
+            # DuckDB refuses ADD COLUMN with an inline NOT NULL. The
+            # column is added with its default, which fills the existing
+            # rows, and SET NOT NULL follows.
             type_expr: str = (
                 self._resolve_type_expression(field_diff=field_diff)
                 or field_diff.data_type_to
                 or "VARCHAR"
             )
+            if field_diff.nullable_to is False and field_diff.default_to is None:
+                statements.append(
+                    self._build_refuse_mandatory_column_over_rows(
+                        field_diff=field_diff,
+                        schema_name=schema_name,
+                        table_name=table_name,
+                    )
+                )
             statements.append(
                 DDLStatement(
                     sql=self._ddl_builder.build_alter_add_column(
@@ -162,6 +173,7 @@ class DuckDBStructureDiffDDLStatementBuilder(BaseStructureDiffDDLStatementBuilde
                         column_name=field_diff.field_name,
                         data_type=type_expr,
                         not_null=False,
+                        default_value=field_diff.default_to,
                     ),
                     description=f"Add column {field_diff.field_name}",
                 )
@@ -234,6 +246,36 @@ class DuckDBStructureDiffDDLStatementBuilder(BaseStructureDiffDDLStatementBuilde
                     )
 
         return statements
+
+    def _build_refuse_mandatory_column_over_rows(
+        self,
+        field_diff: FieldDiff,
+        schema_name: str,
+        table_name: str,
+    ) -> DDLStatement:
+        """Refuse a mandatory column without a default over existing rows.
+
+        Its SET NOT NULL would fail on the rows left NULL, after the
+        ADD COLUMN has already committed: the check runs first so the
+        table stays unchanged.
+        """
+        table_path = f"{schema_name}.{table_name}"
+        return DDLStatement(
+            sql=self._ddl_builder.build_raise_if_table_has_rows(
+                schema=schema_name,
+                table=table_name,
+                message=(
+                    f"Cannot add mandatory column '{field_diff.field_name}' "
+                    f"without a default_value to '{table_path}': the table "
+                    "has rows. Declare a default_value to fill them, or add "
+                    "the field as optional, fill it, then make it mandatory."
+                ),
+            ),
+            description=(
+                f"Check that {table_path} has no rows before adding "
+                f"mandatory column {field_diff.field_name} without a default"
+            ),
+        )
 
     def _resolve_type_expression(self, field_diff: FieldDiff) -> str | None:
         """Resolve the target type expression from a field diff."""

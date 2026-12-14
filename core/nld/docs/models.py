@@ -6,7 +6,7 @@ from pydantic import Field as PydanticField
 
 from nld.pydantic import NldBaseModel
 
-SNAPSHOT_SCHEMA_VERSION: str = "1.5"
+SNAPSHOT_SCHEMA_VERSION: str = "1.8"
 
 STATE_SOURCE_API: str = "api"
 STATE_SOURCE_FILE: str = "file"
@@ -14,13 +14,23 @@ STATE_SOURCE_NONE: str = "none"
 
 
 class DocsSiteProject(NldBaseModel):
-    """One project reachable from a generated site."""
+    """One project reachable from a generated site.
+
+    ``state_url`` is where its live state is read, relative to the page:
+    the lineage of an execution follows runs into the other projects, and
+    the platform site reads every product's state there. ``state_message``
+    says why a product has none; ``predecessors`` are the products it
+    reads, as the catalog declares them.
+    """
 
     name: str
     title: str | None = None
     href: str
     structures: int = 0
     flows: int = 0
+    state_url: str | None = None
+    state_message: str | None = None
+    predecessors: list[str] = PydanticField(default_factory=list)
 
 
 class DocsSiteConfig(NldBaseModel):
@@ -40,6 +50,31 @@ class DocsSiteConfig(NldBaseModel):
     state_generated_at: datetime | None = None
     project_name: str | None = None
     projects: list[DocsSiteProject] = PydanticField(default_factory=list)
+    platform_href: str | None = None
+    platform_index_href: str | None = None
+    platform: bool = False
+    """The root site of a catalog: every product merged, ``projects`` the
+    products, each one's state read where the product publishes it."""
+
+
+class DocsPlatformIndex(NldBaseModel):
+    """What every site of a catalog knows of the other projects.
+
+    Enough to search the whole platform, to open a structure or a flow in
+    the project that declares it, and to follow the lineage of an execution
+    across projects - without loading their snapshots: ``structures`` and
+    ``flows`` name the project declaring each one, ``writes`` and ``reads``
+    are the flow-to-structure edges of every project, ``views`` the flows
+    that move no data.
+    """
+
+    schema_version: str = SNAPSHOT_SCHEMA_VERSION
+    projects: list[DocsSiteProject] = PydanticField(default_factory=list)
+    structures: dict[str, str] = PydanticField(default_factory=dict)
+    flows: dict[str, str] = PydanticField(default_factory=dict)
+    views: list[str] = PydanticField(default_factory=list)
+    writes: list[tuple[str, str]] = PydanticField(default_factory=list)
+    reads: list[tuple[str, str]] = PydanticField(default_factory=list)
 
 
 NODE_TYPE_FLOW: str = "flow"
@@ -48,6 +83,41 @@ NODE_TYPE_STRUCTURE: str = "structure"
 ISSUE_KIND_BROKEN_REFERENCE: str = "broken_reference"
 ISSUE_KIND_EXTERNAL_REFERENCE: str = "external_reference"
 ISSUE_KIND_UNUSED_TEMPLATE: str = "unused_template"
+ISSUE_KIND_SCHEDULING: str = "scheduling"
+
+
+class DocsExpectedRunDependency(NldBaseModel):
+    """The predecessor run one expected run of a flow-triggered task waits for.
+
+    ``period_key`` is the period of that run, keyed in the task's calendar
+    (the same period, or the previous one), None for ``since_last_run``;
+    ``tick`` is when the predecessor is expected to serve it, None when it
+    has no calendar or no period.
+    """
+
+    task_id: str
+    flow_id: str | None = None
+    alignment: str
+    period_key: str | None = None
+    tick: datetime | None = None
+    external: bool = False
+
+
+class DocsExpectedRun(NldBaseModel):
+    """One run nld expects of a task: its tick, its period, what it waits for."""
+
+    tick: datetime
+    period_key: str
+    dependencies: list[DocsExpectedRunDependency] = PydanticField(default_factory=list)
+
+
+class DocsTaskNextRuns(NldBaseModel):
+    """The next runs nld expects of one scheduled task in one environment."""
+
+    environment: str
+    task_id: str
+    flow_id: str
+    runs: list[DocsExpectedRun] = PydanticField(default_factory=list)
 
 
 class DocsSnapshotMeta(NldBaseModel):
@@ -61,6 +131,10 @@ class DocsSnapshotMeta(NldBaseModel):
     generated_at: datetime
     generator_version: str | None = None
     environment: str | None = None
+    next_runs: list[DocsTaskNextRuns] = PydanticField(default_factory=list)
+    """The next runs of every scheduled task after ``generated_at``: they
+    depend on the time of the build, so they live here and not in the
+    content."""
 
 
 class DocsDocumentationBlock(NldBaseModel):
@@ -157,6 +231,8 @@ class DocsStructureSummary(DocsEntitySummary):
 
     structure_type: str = ""
     connector_type: str | None = None
+    database_name: str | None = None
+    schema_name: str | None = None
     short_name: str | None = None
     short_description: str | None = None
     tags: list[str] = PydanticField(default_factory=list)
@@ -191,12 +267,54 @@ class DocsFlowPredecessorSummary(NldBaseModel):
     key_field: str | None = None
 
 
+class DocsScheduleCalendar(NldBaseModel):
+    """The calendar of a scheduled task: its cron, in its timezone, in words.
+
+    ``source_task`` is the schedule-triggered task the cron comes from, the
+    root a flow-triggered task inherits it from.
+    """
+
+    cron: str
+    timezone: str
+    source_task: str | None = None
+    description: str
+
+
+class DocsResolvedSchedule(NldBaseModel):
+    """What nld derives from a task's trigger in one environment.
+
+    The texts are those of ``nld scheduling info``: the calendar, the
+    dependency rule and the cadence. ``cadence_label`` is the short form
+    the graphs draw on a box (``daily · 02:00``). The rule fields are only
+    set for a flow-triggered task.
+    """
+
+    calendar: DocsScheduleCalendar | None = None
+    calendar_text: str
+    derived_cadence: str
+    cadence_text: str
+    cadence_below_declared: bool = False
+    cadence_explanation: str | None = None
+    cadence_label: str
+    rule: str | None = None
+    min_satisfied: int | None = None
+    predecessor_count: int | None = None
+    rule_text: str | None = None
+
+
 class DocsResolvedPredecessor(NldBaseModel):
-    """An upstream task the scheduling resolver settled on for one environment."""
+    """An upstream task the scheduling resolver settled on for one environment.
+
+    ``alignment`` says which of its runs counts, and ``calendar`` is the
+    calendar it runs on, when it has one.
+    """
 
     task_id: str
     flow_id: str | None = None
     external: bool = False
+    alignment: str = "same_period"
+    alignment_text: str | None = None
+    calendar: DocsScheduleCalendar | None = None
 
 
 class DocsFlowScheduleSummary(NldBaseModel):
@@ -206,6 +324,10 @@ class DocsFlowScheduleSummary(NldBaseModel):
     ``resolved_predecessors`` are what the ``SchedulingResolver`` settles on
     once the automatic lineage and the additive / subtractive adjustments are
     applied, which is what the scheduler will actually wait for.
+
+    ``timezone`` is the scheduling timezone the environment declares, None
+    when its crons run in UTC. ``resolved`` is what nld derives from the
+    trigger, None when the environment's scheduling does not resolve.
     """
 
     environment: str
@@ -222,6 +344,8 @@ class DocsFlowScheduleSummary(NldBaseModel):
     params: dict[str, Any] = PydanticField(default_factory=dict)
     max_attempts: int | None = None
     max_attempts_origin: str | None = None
+    timezone: str | None = None
+    resolved: DocsResolvedSchedule | None = None
 
 
 class DocsFlowSummary(DocsEntitySummary):
@@ -303,7 +427,8 @@ class DocsLineageNode(NldBaseModel):
     ``missing`` marks a node a flow references but that no asset declares.
     ``external`` marks one declared by another project of the platform,
     which a single-project build cannot tell apart from a missing one -
-    so it is only ever set when a catalog build says so.
+    so it is only ever set when a catalog build says so. ``external_id``
+    is the id that project declares it under, when it is not this one.
     """
 
     key: str
@@ -311,6 +436,7 @@ class DocsLineageNode(NldBaseModel):
     node_type: str
     external: bool = False
     external_project: str | None = None
+    external_id: str | None = None
     label: str
     namespace: str | None = None
     layer: int = 0
@@ -348,6 +474,8 @@ class DocsProjectSummary(NldBaseModel):
     """The project identity and configuration, credentials excluded."""
 
     name: str
+    # What people call the project; the pages show it in place of ``name``.
+    display_name: str | None = None
     version: str | None = None
     entity_path: str = "."
     default_environment: str | None = None
@@ -381,7 +509,9 @@ class DocsIssue(NldBaseModel):
     not exist (a flow source, a model link side); ``external_reference``
     names one resolved by another project of the platform, which only a
     catalog build can tell apart; ``unused_template`` names a template no
-    structure uses. Only ``broken_reference`` is an error.
+    structure uses; ``scheduling`` is a finding of the scheduling
+    validation, a warning that never fails ``nld docs check``. Only
+    ``broken_reference`` is an error.
     """
 
     kind: str

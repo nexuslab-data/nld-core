@@ -63,7 +63,8 @@ class JinjaRenderEntry:
                 f"Missing parameters for file name pattern: {missing_params}."
             )
         try:
-            return Template(str(self.output_file_name_pattern)).render(**params).strip()
+            template: Template = Template(str(self.output_file_name_pattern))
+            return template.render(**params).strip()
         except Exception as e:
             raise ValueError(
                 f"Failed to render file name with pattern "

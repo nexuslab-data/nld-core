@@ -3,6 +3,7 @@ from collections.abc import Callable
 from typing import Any
 
 from nld.connector.base.connector import SQLDataConnector
+from nld.deploy import EnsuredBackendTables
 from nld.flow.deploy.flow_deploy_metadata_models import (
     FlowDeployHistoryRow,
     FlowDeploymentFlowChangeRow,
@@ -33,10 +34,16 @@ class FlowDeployMetadataManager(NldLoggable):
     def __init__(
         self,
         connector: SQLDataConnector[Any],
+        ensured_backend_tables: EnsuredBackendTables | None = None,
     ) -> None:
         super().__init__()
         self._connector = connector
         self._model_manager = connector.get_model_manager()
+        self._ensured_backend_tables = (
+            ensured_backend_tables
+            if ensured_backend_tables is not None
+            else EnsuredBackendTables()
+        )
 
     # ------------------------------------------------------------------
     # Table lifecycle
@@ -47,31 +54,36 @@ class FlowDeployMetadataManager(NldLoggable):
         metadata_schema: str,
     ) -> None:
         """Create all five metadata tables if they do not exist."""
-        self._model_manager.create_table(
+        self._ensured_backend_tables.ensure_table(
+            connector=self._connector,
             model_class=FlowDeploymentRow,
             schema_name=metadata_schema,
             table_name=NLD_FLOW_DEPLOYMENT_TABLE,
             track_timestamps=True,
         )
-        self._model_manager.create_table(
+        self._ensured_backend_tables.ensure_table(
+            connector=self._connector,
             model_class=FlowDeploymentFlowChangeRow,
             schema_name=metadata_schema,
             table_name=NLD_FLOW_DEPLOYMENT_FLOW_CHANGE_TABLE,
             track_timestamps=True,
         )
-        self._model_manager.create_table(
+        self._ensured_backend_tables.ensure_table(
+            connector=self._connector,
             model_class=FlowDeployHistoryRow,
             schema_name=metadata_schema,
             table_name=NLD_FLOW_HISTORY_TABLE,
             track_timestamps=True,
         )
-        self._model_manager.create_table(
+        self._ensured_backend_tables.ensure_table(
+            connector=self._connector,
             model_class=FlowDeployMetadataRow,
             schema_name=metadata_schema,
             table_name=NLD_FLOW_STATE_TABLE,
             track_timestamps=True,
         )
-        self._model_manager.create_table(
+        self._ensured_backend_tables.ensure_table(
+            connector=self._connector,
             model_class=FlowDeploymentStructureChangeRow,
             schema_name=metadata_schema,
             table_name=NLD_FLOW_DEPLOYMENT_STRUCTURE_CHANGE_TABLE,
@@ -244,9 +256,10 @@ class FlowDeployMetadataManager(NldLoggable):
     ) -> None:
         """Delete the current state row of a flow.
 
-        Used by rename_flow directives: the renamed flow records a
+        Used by rename_flow directives (the renamed flow records a
         fresh row under its new name and the old row must not read
-        as a REMOVED flow afterwards.
+        as a REMOVED flow afterwards) and to retire the record of a
+        REMOVED flow.
         """
         self._connector.delete_from(
             table_path=f"{metadata_schema}.{NLD_FLOW_STATE_TABLE}",

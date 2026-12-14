@@ -1,9 +1,10 @@
 import os
 from typing import Any
 
-from pydantic import Field
+from pydantic import ConfigDict, Field, field_validator
 
 from nld.pydantic import NldBaseModel
+from nld.utils import validate_period_timezone
 
 from .project_exceptions import (
     NldEnvironmentError,
@@ -13,15 +14,52 @@ from .project_exceptions import (
 NLD_ENVIRONMENT_ENV_VAR = "NLD__ENVIRONMENT"
 
 
+class EnvironmentSchedulingConfig(NldBaseModel):
+    """Scheduling settings of a single named environment.
+
+    ``timezone`` is the IANA zone every cron of the environment is evaluated
+    in, so nld-core, not the scheduler's default, decides when a flow is
+    expected to run. Left unset, crons are evaluated in UTC and
+    ``nld scheduling validate`` warns. Unknown keys are refused, so a
+    misspelt ``timzone`` is an error rather than a silent UTC calendar.
+
+    Example YAML:
+        scheduling:
+          timezone: Europe/Paris
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    timezone: str | None = None
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, value: str | None) -> str | None:
+        """Refuse a timezone name that zoneinfo does not know."""
+        if value is None:
+            return None
+        try:
+            return validate_period_timezone(value)
+        except ValueError as error:
+            raise ValueError(
+                f"Unknown scheduling timezone '{value}': expected an IANA name "
+                "such as Europe/Paris"
+            ) from error
+
+
 class EnvironmentConfig(NldBaseModel):
     """Configuration of a single named environment.
 
     An environment selects a connection profile (resolved through the existing
-    connection profile mechanism) and may override project-level variables for
-    that environment only.
+    connection profile mechanism), may override project-level variables for
+    that environment only, and declares its scheduling settings (the timezone
+    its crons are evaluated in).
     """
 
     connection_profile: str | None = None
+    scheduling: EnvironmentSchedulingConfig = Field(
+        default_factory=EnvironmentSchedulingConfig,
+    )
     variables: dict[str, str] = Field(default_factory=dict)
 
 
@@ -42,6 +80,8 @@ class EnvironmentsConfig(NldBaseModel):
                 schema_name: opendata_dev
             prd:
               connection_profile: default
+              scheduling:
+                timezone: Europe/Paris
     """
 
     default: str | None = None
@@ -75,6 +115,24 @@ class EnvironmentsConfig(NldBaseModel):
                 available=self.get_environment_names(),
             )
         return self.values[name]
+
+    def get_scheduling_timezone(self, name: str) -> str | None:
+        """Return the scheduling timezone an environment declares, or None.
+
+        Never raises: a FlowTask may schedule an environment that
+        ``nld_project.yml`` does not declare, and its crons then run in UTC
+        like those of a declared environment without a timezone.
+
+        Example:
+            >>> EnvironmentsConfig.from_dict(
+            ...     {"values": {"prd": {"scheduling": {"timezone": "Europe/Paris"}}}},
+            ... ).get_scheduling_timezone("prd")
+            'Europe/Paris'
+        """
+        environment = self.values.get(name)
+        if environment is None:
+            return None
+        return environment.scheduling.timezone
 
     def resolve_name(self, requested: str | None = None) -> str:
         """Resolve the active environment name.

@@ -34,6 +34,18 @@ from nld.utils.user_display import (
 )
 
 
+def _format_period(info: FlowExecutionInfo) -> str | None:
+    """Return the period an execution served and its tick, None without one.
+
+    The tick keeps its UTC offset, the scheduling timezone it was taken in.
+    """
+    if info.period_key is None:
+        return None
+    if info.scheduled_at is None:
+        return info.period_key
+    return f"{info.period_key}, scheduled at {info.scheduled_at.isoformat()}"
+
+
 def render_execution_state_text(info: FlowExecutionInfo | None) -> str:
     """Render the latest execution as a multi-line text block.
 
@@ -56,6 +68,9 @@ def render_execution_state_text(info: FlowExecutionInfo | None) -> str:
         ("Started", format_datetime_for_display(info.started_at)),
         ("Ended", ended_display),
     ]
+    period_line = _format_period(info)
+    if period_line is not None:
+        pairs.append(("Period", period_line))
     pull_line = format_datetime_range(start=info.pull_from, end=info.pull_to)
     if pull_line is not None:
         pairs.append(("Pull", pull_line))
@@ -109,6 +124,9 @@ def render_execution_overview_text(info: FlowExecutionInfo) -> str:
         ("Completed at", format_datetime_for_display(info.ended_at)),
         ("Duration", duration or "N/A"),
     ]
+    period_line = _format_period(info)
+    if period_line is not None:
+        pairs.append(("Period", period_line))
     row_summary = info.get_row_count_summary()
     if row_summary is not None:
         # Drop the leading "Rows: " segment so the label aligns with the
@@ -129,13 +147,15 @@ def render_execution_history_text(history: FlowExecutionHistory) -> str:
 
     The table is wrapped in blank lines so it stands out from any
     preceding initialisation logs printed before the CLI emits the
-    rendering.
+    rendering. The ``period`` column, the period each execution served,
+    is dropped when no execution recorded one.
     """
     if not history.executions:
         return "No executions recorded yet.\n"
 
     headers = [
         "flow_uid",
+        "period",
         "status",
         "started_at",
         "completed_at",
@@ -147,6 +167,7 @@ def render_execution_history_text(history: FlowExecutionHistory) -> str:
         rows.append(
             [
                 execution.flow_uid,
+                execution.period_key or "",
                 execution.execution_status or "N/A",
                 format_datetime_for_display(execution.started_at),
                 format_datetime_for_display(execution.ended_at),
@@ -158,7 +179,11 @@ def render_execution_history_text(history: FlowExecutionHistory) -> str:
                 execution.data_load_strategy,
             ]
         )
-    table_lines = format_aligned_table(headers=headers, rows=rows)
+    table_lines = format_aligned_table(
+        headers=headers,
+        rows=rows,
+        droppable_columns=("period",),
+    )
     return "\n" + "\n".join(table_lines) + "\n\n"
 
 

@@ -1,8 +1,9 @@
 from typing import Any
 
-from pydantic import ConfigDict
+from pydantic import ConfigDict, Field
 
 from nld.pydantic import NldBaseModel
+from nld.structure import MASKED_VALUE
 
 
 class DataQualityContext(NldBaseModel):
@@ -20,3 +21,20 @@ class DataQualityContext(NldBaseModel):
     baseline_row_count: int | None = None
     connector: Any
     table_path: str
+    sensitive_columns: set[str] = Field(
+        default_factory=set,
+        description=(
+            "Lowercased names of the sensitive target columns, lowercased "
+            "because engines disagree on identifier casing"
+        ),
+    )
+
+    def mask_value(self, column: str | None, value: Any) -> Any:
+        """Mask a value read from a sensitive column, keep any other value."""
+        if (
+            value is not None
+            and column is not None
+            and column.lower() in self.sensitive_columns
+        ):
+            return MASKED_VALUE
+        return value

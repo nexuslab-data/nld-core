@@ -207,6 +207,8 @@ class S3ExecutionDuckDBBackendStateManager(S3ExecutionBackendStateManagerBase):
             ),
             source_extracted_at=row_dict.get("source_extracted_at"),
             source_last_updated_at=row_dict.get("source_last_updated_at"),
+            period_key=row_dict.get("period_key"),
+            scheduled_at=row_dict.get("scheduled_at"),
             steps=steps,
         )
 
@@ -307,6 +309,8 @@ class S3ExecutionDuckDBBackendStateManager(S3ExecutionBackendStateManagerBase):
             "previous_layer_last_updated_at": info.previous_layer_last_updated_at,
             "source_extracted_at": info.source_extracted_at,
             "source_last_updated_at": info.source_last_updated_at,
+            "period_key": info.period_key,
+            "scheduled_at": info.scheduled_at,
             "steps": steps_json,
         }
 

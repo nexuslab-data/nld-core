@@ -55,7 +55,12 @@ class StructureAuditRenderTask(StandardTask):
             entity_key=name,
             namespace=namespace,
         )
-        self.model = namespaced.model
+        structure = namespaced.model.structure.resolve(
+            entity_type=EntityTypeNames.STRUCTURE,
+        )
+        self.model = namespaced.model.mask_sensitive_values(
+            sensitive_columns=set(structure.get_sensitive_field_names()),
+        )
 
     def run(self, **kwargs: Any) -> bool:
         markdown = render_audit_to_markdown(self.model)

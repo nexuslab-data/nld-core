@@ -1,11 +1,19 @@
 import logging
 import socket
 
+from pydantic import ValidationError
+
+from nld.connector.base.exceptions import (
+    UnavailableConnectionConfigException,
+    UnavailableConnectionProfileException,
+)
+
 ERROR_CATEGORY_CONNECTION: str = "connection failed"
 ERROR_CATEGORY_AUTHENTICATION: str = "authentication failed"
 ERROR_CATEGORY_MISSING_OBJECT: str = "table or schema missing"
 ERROR_CATEGORY_CONFIGURATION: str = "configuration error"
 ERROR_CATEGORY_TIMEOUT: str = "timed out"
+ERROR_CATEGORY_UNEXPECTED_FORMAT: str = "unexpected metadata format"
 ERROR_CATEGORY_OTHER: str = "backend error"
 
 _CATEGORY_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -52,6 +60,18 @@ def categorise_backend_error(error: BaseException) -> str:
         type(error).__name__,
         error,
     )
+    # Nothing was contacted: saying "connection failed" would send the reader
+    # after the network instead of the missing connection or profile.
+    if isinstance(
+        error,
+        UnavailableConnectionConfigException | UnavailableConnectionProfileException,
+    ):
+        return f"{ERROR_CATEGORY_CONFIGURATION} ({type(error).__name__})"
+    # The backend answered with rows this version cannot read, typically
+    # metadata written by another nld-core version. Pydantic says "missing"
+    # for an absent field, which the hints would take for configuration.
+    if isinstance(error, ValidationError):
+        return f"{ERROR_CATEGORY_UNEXPECTED_FORMAT} ({type(error).__name__})"
     if isinstance(error, TimeoutError | socket.timeout):
         return f"{ERROR_CATEGORY_TIMEOUT} ({type(error).__name__})"
     if isinstance(error, ConnectionError | OSError):

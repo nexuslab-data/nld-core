@@ -1,4 +1,4 @@
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 from nld.connector.sqlite.engine.sqlite_native.connector import (
     SQLiteSQLConnector,
@@ -15,6 +15,7 @@ from nld.flow.execution.execution_info import (
 from nld.flow.execution.manager import (
     ExecutionBackendStateManager,
 )
+from nld.flow.execution.table_columns import SQLExecutionPeriodColumnsMixin
 from nld.flow.execution.utils import (
     EXECUTION_HISTORY_NAME,
     EXECUTION_STATE_NAME,
@@ -34,6 +35,7 @@ SQLITE_EXECUTION_STEP_HISTORY_TABLE_NAME = (
 
 class SQLiteExecutionBackendStateManager(
     SQLiteBackendMixin,
+    SQLExecutionPeriodColumnsMixin,
     ExecutionBackendStateManager[SQLiteSQLConnector],
 ):
     """Execution - SQLite - Backend State Manager
@@ -42,6 +44,12 @@ class SQLiteExecutionBackendStateManager(
     """
 
     _EXCLUDE_FIELDS: set[str] = {"steps"}
+    _HISTORY_TABLE_NAME = SQLITE_EXECUTION_HISTORY_TABLE_NAME
+    _PERIOD_COLUMN_TYPES: ClassVar[dict[str, str]] = {
+        "period_key": "TEXT",
+        "scheduled_at": "TIMESTAMPTZ",
+    }
+    _STATE_TABLE_NAME = SQLITE_EXECUTION_STATE_TABLE_NAME
 
     param_definitions = []
 
@@ -66,6 +74,7 @@ class SQLiteExecutionBackendStateManager(
         self.pydantic_manager = self.backend_connector.get_model_manager()
 
         self._ensure_tables_exist()
+        self._resolve_period_columns()
 
         self.log_event(
             ExecutionBackendEngineInitialized(
@@ -116,7 +125,7 @@ class SQLiteExecutionBackendStateManager(
                     "flow_namespace": self.flow_namespace,
                     "flow_name": self.flow_name,
                 },
-                exclude_fields=self._EXCLUDE_FIELDS,
+                exclude_fields=self._state_exclude_fields,
             ),
         )
 
@@ -135,7 +144,7 @@ class SQLiteExecutionBackendStateManager(
                     "flow_name": self.flow_name,
                 },
                 order_by=["-started_at"],
-                exclude_fields=self._EXCLUDE_FIELDS,
+                exclude_fields=self._history_exclude_fields,
             ),
         )
 
@@ -171,13 +180,14 @@ class SQLiteExecutionBackendStateManager(
         current_execution_info: FlowExecutionInfo,
     ) -> None:
         """Save execution info header at the start of execution."""
+        self._warn_missing_period_columns()
         self.pydantic_manager.upsert_model(
             model=current_execution_info,
             schema_name=self.backend_schema_name,
             table_name=SQLITE_EXECUTION_HISTORY_TABLE_NAME,
             conflict_fields=["flow_uid"],
             commit=True,
-            exclude_fields=self._EXCLUDE_FIELDS,
+            exclude_fields=self._history_exclude_fields,
             track_timestamps=True,
         )
 
@@ -206,7 +216,7 @@ class SQLiteExecutionBackendStateManager(
             table_name=SQLITE_EXECUTION_HISTORY_TABLE_NAME,
             conflict_fields=["flow_uid"],
             commit=False,
-            exclude_fields=self._EXCLUDE_FIELDS,
+            exclude_fields=self._history_exclude_fields,
             track_timestamps=True,
         )
 
@@ -241,6 +251,6 @@ class SQLiteExecutionBackendStateManager(
             table_name=SQLITE_EXECUTION_STATE_TABLE_NAME,
             conflict_fields=["flow_namespace", "flow_name"],
             commit=False,
-            exclude_fields=self._EXCLUDE_FIELDS,
+            exclude_fields=self._state_exclude_fields,
             track_timestamps=True,
         )

@@ -2,6 +2,8 @@ from typing import Any, ClassVar
 
 from nld.parameters import ExecutionParameterDefinition
 from nld.service import EntityTypeNames
+from nld.structure.audit import AuditColumn
+from nld.structure.field import SENSITIVE_MARKER
 from nld.task.base import StandardTask
 
 
@@ -35,7 +37,12 @@ class StructureAuditInfoTask(StandardTask):
             namespace=namespace,
         )
         self.audit_namespace = namespaced.namespace
-        self.model = namespaced.model
+        structure = namespaced.model.structure.resolve(
+            entity_type=EntityTypeNames.STRUCTURE,
+        )
+        self.model = namespaced.model.mask_sensitive_values(
+            sensitive_columns=set(structure.get_sensitive_field_names()),
+        )
 
     def run(self, **kwargs: Any) -> bool:
         audit = self.model
@@ -100,7 +107,7 @@ class StructureAuditInfoTask(StandardTask):
             coverage = column.coverage
             rows.append(
                 [
-                    column.name,
+                    self._column_label(column),
                     column.data_type or "",
                     "yes" if column.nullable else "no",
                     "yes" if column.primary_key else "",
@@ -125,6 +132,8 @@ class StructureAuditInfoTask(StandardTask):
             ],
             rows=rows,
         )
+        if any(column.sensitive for column in self.model.get_columns()):
+            self.log_info(f"{SENSITIVE_MARKER} sensitive column: its values are masked")
         self.log_empty_line()
 
     def _render_distributions(self) -> None:
@@ -138,9 +147,14 @@ class StructureAuditInfoTask(StandardTask):
             assert distribution is not None
             suffix = " (truncated)" if distribution.truncated else ""
             self.log_info(
-                f"  {column.name}: {len(distribution.values)} value(s), "
+                f"  {self._column_label(column)}: {len(distribution.values)} value(s), "
                 f"top_n={distribution.top_n}{suffix}"
             )
             for entry in distribution.values:
                 pct = "" if entry.pct is None else f" ({entry.pct}%)"
                 self.log_info(f"      {entry.value}: {entry.count}{pct}")
+
+    @staticmethod
+    def _column_label(column: AuditColumn) -> str:
+        """Append the sensitive marker to the name of a sensitive column."""
+        return f"{column.name} {SENSITIVE_MARKER}" if column.sensitive else column.name

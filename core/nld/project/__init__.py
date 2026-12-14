@@ -3,6 +3,10 @@ from .additional_entity_paths import (
     PACKAGE_ENTITY_PATH_SCHEME,
     resolve_additional_entity_paths,
 )
+from .catalog_scheduling import (
+    collect_catalog_writers,
+    resolve_catalog_scheduling_graphs,
+)
 from .deploy_config import (
     DeployNamespaceConfig,
     DeployNamespaceMapping,
@@ -10,6 +14,7 @@ from .deploy_config import (
 from .environment_config import (
     NLD_ENVIRONMENT_ENV_VAR,
     EnvironmentConfig,
+    EnvironmentSchedulingConfig,
     EnvironmentsConfig,
 )
 from .project import (
@@ -27,6 +32,7 @@ __all__ = [
     "DeployNamespaceConfig",
     "DeployNamespaceMapping",
     "EnvironmentConfig",
+    "EnvironmentSchedulingConfig",
     "EnvironmentsConfig",
     "NLD_ENVIRONMENT_ENV_VAR",
     "NLD_PROJECT_CATALOG_FILENAME",
@@ -35,5 +41,7 @@ __all__ = [
     "NldProjectCatalogEntry",
     "PACKAGE_ENTITY_PATH_SCHEME",
     "Project",
+    "collect_catalog_writers",
     "resolve_additional_entity_paths",
+    "resolve_catalog_scheduling_graphs",
 ]

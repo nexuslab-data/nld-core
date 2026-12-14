@@ -9,6 +9,8 @@ from nld.scheduling.task import (
     SchedulingFrequencyTask,
     SchedulingInfoTask,
     SchedulingListTask,
+    SchedulingNextTask,
+    SchedulingPlanTask,
     SchedulingValidateTask,
 )
 from nld.task.task_utils import execute_task
@@ -30,8 +32,9 @@ def scheduling(ctx: click.Context, /, **kwargs: Any) -> None:
 )
 @params.nld_root_folder_path
 @params_scheduling.environment
+@params_scheduling.catalog_folder
 def scheduling_validate(ctx: Any, **kwargs: Any) -> tuple[bool, Any]:
-    """Validate an environment's scheduling has no cycles."""
+    """Validate an environment's scheduling (no cycles, calendars, read builders)."""
     return execute_task(SchedulingValidateTask)  # type: ignore[no-any-return]
 
 
@@ -96,3 +99,39 @@ def scheduling_info(ctx: Any, **kwargs: Any) -> tuple[bool, Any]:
 def scheduling_list(ctx: Any, **kwargs: Any) -> tuple[bool, Any]:
     """List scheduled flow tasks, optionally scoped to one environment."""
     return execute_task(SchedulingListTask)  # type: ignore[no-any-return]
+
+
+@requires_wrapper.nld_command(
+    group=scheduling,
+    command_name="next",
+    logger_formatter=StandardNldFormatter(),
+    silent_completion=True,
+    with_project=True,
+)
+@params_scheduling.next_task_name
+@params_scheduling.task_namespace
+@params_scheduling.next_count
+@params_scheduling.environment
+@params.nld_root_folder_path
+def scheduling_next(ctx: Any, **kwargs: Any) -> tuple[bool, Any]:
+    """Show the next ticks of scheduled tasks, with their period."""
+    return execute_task(SchedulingNextTask)  # type: ignore[no-any-return]
+
+
+@requires_wrapper.nld_command(
+    group=scheduling,
+    command_name="plan",
+    logger_formatter=StandardNldFormatter(),
+    silent_completion=True,
+    with_project=True,
+)
+@params_scheduling.plan_from
+@params_scheduling.plan_to
+@params_scheduling.plan_task_name
+@params_scheduling.task_namespace
+@params_scheduling.plan_display_format
+@params_scheduling.environment
+@params.nld_root_folder_path
+def scheduling_plan(ctx: Any, **kwargs: Any) -> tuple[bool, Any]:
+    """Show the expected runs of a date range and what each depends on."""
+    return execute_task(SchedulingPlanTask)  # type: ignore[no-any-return]

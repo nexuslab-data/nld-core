@@ -426,6 +426,24 @@ class PostgreSQLStructureReader(SQLConnectorStructureReader[Psycopg2SQLConnector
         """
         return pg_type.upper() if pg_type else ""
 
+    def get_bound_dependents(
+        self,
+        schema: str,
+        object_names: list[str],
+    ) -> list[str]:
+        """Return the objects PostgreSQL binds to these tables and views.
+
+        Covers every schema and kind of object, unlike the dependent view
+        queries: views, materialized views, policies, foreign keys, SQL
+        functions, child tables and publications.
+        """
+        query = self._ddl_builder.build_bound_dependents_query(
+            schema=schema,
+            object_names=object_names,
+        )
+        result = self._connector.execute_query(query)
+        return sorted(record["dependent"] for record in result.get_result_records())
+
     def get_dependent_views(
         self,
         schema: str,
@@ -464,3 +482,16 @@ class PostgreSQLStructureReader(SQLConnectorStructureReader[Psycopg2SQLConnector
         for source_name, view_names in graph.items():
             graph[source_name] = sorted(view_names)
         return graph
+
+    def get_row_security(
+        self,
+        schema: str,
+        object_name: str,
+    ) -> list[str]:
+        """Return the row level security flags and the policies of a table."""
+        query = self._ddl_builder.build_row_security_query(
+            schema=schema,
+            object_name=object_name,
+        )
+        result = self._connector.execute_query(query)
+        return sorted(record["element"] for record in result.get_result_records())

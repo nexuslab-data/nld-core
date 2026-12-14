@@ -1,9 +1,16 @@
 import os
+import re
 import webbrowser
 from typing import Any, ClassVar
 
-from nld.docs.catalog import CatalogSiteBuilder, collect_catalog_structure_owners
+from nld.docs.catalog import (
+    CatalogProjectBuild,
+    CatalogProjectFailure,
+    CatalogSiteBuilder,
+    collect_catalog_structure_owners,
+)
 from nld.docs.models import (
+    ISSUE_KIND_SCHEDULING,
     ISSUE_KIND_UNUSED_TEMPLATE,
     STATE_SOURCE_API,
     STATE_SOURCE_FILE,
@@ -14,19 +21,173 @@ from nld.docs.models import (
 from nld.docs.server.docs_server import (
     DEFAULT_HOST,
     DEFAULT_PORT,
+    DocsServedSite,
     DocsServer,
     is_loopback_host,
 )
 from nld.docs.site.site_builder import DocsSiteBuilder
 from nld.docs.snapshot_builder import ProjectSnapshotBuilder
-from nld.docs.state.cache import DEFAULT_STATE_TTL_SECONDS, CachedStateProvider
 from nld.docs.state.collector import LiveStateCollector
-from nld.docs.state.models import DocsLiveState
+from nld.docs.state.store import (
+    MAX_SYNC_INTERVAL_MINUTES,
+    SYNC_STATUS_SUCCEEDED,
+    DocsStateStore,
+    DocsStateStoreLockedError,
+    DocsSyncRun,
+    DocsSyncSchedule,
+    MemoryStateStore,
+    open_state_store,
+)
+from nld.docs.state.sync import (
+    DocsStateSynchronizer,
+    StateCollect,
+)
+from nld.docs.state.target import DocsStateTarget
 from nld.parameters import ExecutionParameterDefinition
 from nld.project.project_catalog import NldProjectCatalog
 from nld.task.base import StandardTask
 
 DEFAULT_TARGET_FOLDER_NAME: str = os.path.join("output", "nld-docs")
+
+# Beside the site, never inside it: the site folder is served as is, and the
+# store holds what the backends returned.
+DEFAULT_STATE_STORE_FOLDER_NAME: str = os.path.join("output", "nld-docs-state")
+
+# The level each issue kind is logged at, ``error`` for the others.
+_ISSUE_LEVELS: dict[str, str] = {
+    ISSUE_KIND_SCHEDULING: "warning",
+    ISSUE_KIND_UNUSED_TEMPLATE: "info",
+}
+
+# What the commands reading the live state take besides the environment.
+STATE_INIT_PARAMS: list[str | ExecutionParameterDefinition] = [
+    ExecutionParameterDefinition(name="profile_name", mandatory=False),
+    ExecutionParameterDefinition(name="history_runs", mandatory=False, data_type="int"),
+]
+
+SERVER_INIT_PARAMS: list[str | ExecutionParameterDefinition] = [
+    ExecutionParameterDefinition(name="host", mandatory=False),
+    ExecutionParameterDefinition(name="port", mandatory=False, data_type="int"),
+    ExecutionParameterDefinition(name="no_state", mandatory=False, data_type="bool"),
+    ExecutionParameterDefinition(
+        name="open_browser", mandatory=False, data_type="bool"
+    ),
+    ExecutionParameterDefinition(
+        name="sync_interval", mandatory=False, data_type="int"
+    ),
+    ExecutionParameterDefinition(name="state_store", mandatory=False),
+]
+
+
+def default_state_store_path(
+    root_folder_path: str,
+    environment: str | None,
+    profile_name: str | None,
+    prefix: str = "",
+) -> str:
+    """One store file per environment and profile, so their states never mix."""
+    label = "-".join(part for part in (environment or "default", profile_name) if part)
+    safe_label = re.sub(r"[^A-Za-z0-9_.-]+", "_", label)
+    return os.path.join(
+        root_folder_path,
+        DEFAULT_STATE_STORE_FOLDER_NAME,
+        f"{prefix}{safe_label}.duckdb",
+    )
+
+
+def resolve_sync_schedule(sync_interval: int | None) -> DocsSyncSchedule | None:
+    """The schedule ``--sync-interval`` sets; None keeps the one the store holds.
+
+    0 switches the automatic sync off, any other value syncs every that many
+    minutes.
+    """
+    if sync_interval is None:
+        return None
+    if not 0 <= sync_interval <= MAX_SYNC_INTERVAL_MINUTES:
+        raise ValueError(
+            f"--sync-interval takes minutes, from 0 to {MAX_SYNC_INTERVAL_MINUTES}: "
+            f"{sync_interval}"
+        )
+    if sync_interval == 0:
+        return DocsSyncSchedule(enabled=False)
+    return DocsSyncSchedule(enabled=True, interval_minutes=sync_interval)
+
+
+def describe_sync_schedule(schedule: DocsSyncSchedule | None) -> str:
+    """Say in the terminal when the live state is synced."""
+    if schedule is None or not schedule.enabled:
+        return (
+            "Live state synced on demand, from the Admin page, where an automatic "
+            "sync can be switched on"
+        )
+    return (
+        f"Live state synced every {schedule.interval_minutes:g} minute(s), "
+        f"and on demand from the Admin page"
+    )
+
+
+def create_state_synchronizer(
+    task: StandardTask,
+    collectors: dict[str, StateCollect],
+    state_store: str | None,
+    default_store_path: str,
+    sync_interval: int | None,
+) -> DocsStateSynchronizer:
+    """Open the store and build the synchroniser the server runs."""
+    path = state_store or default_store_path
+    store: DocsStateStore
+    try:
+        store = open_state_store(path=path)
+    except DocsStateStoreLockedError as error:
+        store = MemoryStateStore(fallback_reason=str(error))
+    if store.fallback_reason:
+        task.log_warn(store.fallback_reason)
+    task.log_info(
+        f"Live state kept in {store.location}"
+        if store.location
+        else "Live state kept in memory"
+    )
+
+    schedule = resolve_sync_schedule(sync_interval=sync_interval)
+    task.log_info(describe_sync_schedule(schedule=schedule or store.load_schedule()))
+
+    def report(sync_run: DocsSyncRun) -> None:
+        """Say in the terminal how each sync went."""
+        summary = (
+            f"State of {sync_run.project} synced ({sync_run.trigger}) in "
+            f"{sync_run.duration_seconds or 0:.1f} s: {sync_run.flows_read} "
+            f"flow(s) read, {sync_run.runs_stored} run(s) stored"
+        )
+        if sync_run.status == SYNC_STATUS_SUCCEEDED:
+            task.log_info(summary)
+        else:
+            task.log_warn(f"{summary}; failed: {sync_run.message}")
+
+    return DocsStateSynchronizer(
+        store=store,
+        collectors=collectors,
+        schedule=schedule,
+        listener=report,
+    )
+
+
+def log_state_target(
+    task: StandardTask,
+    collector: LiveStateCollector,
+) -> None:
+    """Say which system the state comes from, and warn when none was chosen."""
+    target = collector.target
+    task.log_info(
+        f"Live state read through connection profile '{target.profile_label}'"
+        + (f" for environment '{target.environment}'" if target.environment else "")
+    )
+    if target.is_unbound:
+        task.log_warn(
+            f"Environment '{target.environment}' declares no connection_profile, "
+            f"so the default one is read. Pass --profile-name, or declare "
+            f"environments.values.{target.environment}.connection_profile in "
+            f"nld_project.yml."
+        )
 
 
 class AbstractDocsTask(StandardTask):
@@ -54,10 +215,14 @@ class AbstractDocsTask(StandardTask):
         state_url: str | None = None,
         state_source: str | None = None,
         catalog: str | None = None,
+        profile_name: str | None = None,
+        history_runs: int | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self.environment = environment
+        self.profile_name = profile_name
+        self.history_runs = history_runs
         self.catalog_folder_path = os.path.abspath(catalog) if catalog else None
         self.base_url = base_url
         self.state_url = state_url
@@ -91,6 +256,21 @@ class AbstractDocsTask(StandardTask):
             external_structures=self.external_structures(),
         )
         return builder.build()
+
+    def state_collector(
+        self,
+        snapshot: ProjectSnapshot,
+    ) -> LiveStateCollector:
+        """Build the collector of the environment the command names."""
+        collector = LiveStateCollector.for_environment(
+            execution_context=self.execution_context,
+            snapshot=snapshot,
+            environment=self.environment,
+            profile_name=self.profile_name,
+            runs_per_flow=self.history_runs,
+        )
+        log_state_target(task=self, collector=collector)
+        return collector
 
     def external_structures(self) -> dict[str, str]:
         """Structures declared by the other projects of the catalog."""
@@ -155,12 +335,17 @@ class AbstractDocsTask(StandardTask):
         self,
         snapshot: ProjectSnapshot,
     ) -> None:
-        """Report the broken references and unused templates the build found."""
+        """Report the issues the build found, each with its level.
+
+        An unused template is information and a scheduling finding a
+        warning: neither fails ``nld docs check``. Every other issue is an
+        error.
+        """
         if not snapshot.issues:
             return
         self.log_info("Repository issues:")
         for issue in snapshot.issues:
-            level = "info" if issue.kind == ISSUE_KIND_UNUSED_TEMPLATE else "error"
+            level = _ISSUE_LEVELS.get(issue.kind, "error")
             self.log_info(f"  [{level}] {issue.asset}: {issue.message}")
 
 
@@ -211,24 +396,38 @@ class DocsDeployTask(AbstractDocsTask):
         return True
 
 
+def serve_until_interrupted(
+    task: StandardTask,
+    server: DocsServer,
+    exposes_state: bool,
+    open_browser: bool,
+) -> None:
+    """Run a documentation server in the foreground, until Ctrl+C."""
+    server.create()
+    task.log_info(f"nld docs available on {server.url}")
+    if exposes_state and not is_loopback_host(server.host):
+        task.log_warn(
+            f"Binding to {server.host} exposes the live-state API beyond this "
+            f"machine; use --no-state or a loopback address on shared networks."
+        )
+    task.log_info("Press Ctrl+C to stop.")
+    if open_browser:
+        webbrowser.open(server.url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        task.log_info("Stopped.")
+
+
 class DocsServeTask(AbstractDocsTask):
     """``nld docs serve`` — build the site and serve it with the state API."""
 
     init_params: ClassVar[list[str | ExecutionParameterDefinition]] = [
         *AbstractDocsTask.init_params,
-        ExecutionParameterDefinition(name="host", mandatory=False),
-        ExecutionParameterDefinition(name="port", mandatory=False, data_type="int"),
-        ExecutionParameterDefinition(
-            name="no_state", mandatory=False, data_type="bool"
-        ),
+        *STATE_INIT_PARAMS,
+        *SERVER_INIT_PARAMS,
         ExecutionParameterDefinition(
             name="no_build", mandatory=False, data_type="bool"
-        ),
-        ExecutionParameterDefinition(
-            name="open_browser", mandatory=False, data_type="bool"
-        ),
-        ExecutionParameterDefinition(
-            name="state_ttl", mandatory=False, data_type="int"
         ),
     ]
 
@@ -241,7 +440,8 @@ class DocsServeTask(AbstractDocsTask):
         no_state: bool = False,
         no_build: bool = False,
         open_browser: bool = False,
-        state_ttl: int | None = None,
+        sync_interval: int | None = None,
+        state_store: str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -254,9 +454,8 @@ class DocsServeTask(AbstractDocsTask):
         self.no_state = bool(no_state)
         self.no_build = bool(no_build)
         self.open_browser = bool(open_browser)
-        self.state_ttl_seconds = (
-            float(state_ttl) if state_ttl is not None else DEFAULT_STATE_TTL_SECONDS
-        )
+        self.sync_interval = sync_interval
+        self.state_store = state_store
 
     def create_server(self) -> DocsServer:
         """Build the site when asked to and return the configured server."""
@@ -267,48 +466,40 @@ class DocsServeTask(AbstractDocsTask):
                 state_source=(STATE_SOURCE_NONE if self.no_state else STATE_SOURCE_API),
             )
 
-        state_provider = None
+        synchronizer = None
         if not self.no_state:
-
-            def collect_state() -> DocsLiveState:
-                """Collect the live state when the cache asks for it."""
-                collector = LiveStateCollector(
-                    execution_context=self.execution_context,
-                    snapshot=snapshot,
+            synchronizer = create_state_synchronizer(
+                task=self,
+                collectors={
+                    snapshot.project.name: self.state_collector(
+                        snapshot=snapshot
+                    ).collect
+                },
+                state_store=self.state_store,
+                default_store_path=default_state_store_path(
+                    root_folder_path=self.execution_context.get_nld_root_folder_path(),
                     environment=self.environment,
-                )
-                return collector.collect()
-
-            state_provider = CachedStateProvider(
-                collector=collect_state,
-                ttl_seconds=self.state_ttl_seconds,
+                    profile_name=self.profile_name,
+                ),
+                sync_interval=self.sync_interval,
             )
 
         return DocsServer(
             site_folder_path=self.target_folder_path,
             snapshot=snapshot,
-            state_provider=state_provider,
+            synchronizer=synchronizer,
             host=self.host,
             port=self.port,
         )
 
     def run(self, **kwargs: Any) -> bool:
         """Serve the documentation until the process is interrupted."""
-        server = self.create_server()
-        server.create()
-        self.log_info(f"nld docs available on {server.url}")
-        if not is_loopback_host(self.host) and not self.no_state:
-            self.log_warn(
-                f"Binding to {self.host} exposes the live-state API beyond this "
-                f"machine; use --no-state or a loopback address on shared networks."
-            )
-        self.log_info("Press Ctrl+C to stop.")
-        if self.open_browser:
-            webbrowser.open(server.url)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            self.log_info("Stopped.")
+        serve_until_interrupted(
+            task=self,
+            server=self.create_server(),
+            exposes_state=not self.no_state,
+            open_browser=self.open_browser,
+        )
         return True
 
 
@@ -321,15 +512,15 @@ class DocsStateBuildTask(AbstractDocsTask):
     a browser, no CORS. The cost is that the state is as fresh as the job.
     """
 
+    init_params: ClassVar[list[str | ExecutionParameterDefinition]] = [
+        *AbstractDocsTask.init_params,
+        *STATE_INIT_PARAMS,
+    ]
+
     def run(self, **kwargs: Any) -> bool:
         """Collect the live state and write it next to the site."""
         snapshot = self.build_snapshot()
-        collector = LiveStateCollector(
-            execution_context=self.execution_context,
-            snapshot=snapshot,
-            environment=self.environment,
-        )
-        state = collector.collect()
+        state = self.state_collector(snapshot=snapshot).collect()
 
         site_builder = DocsSiteBuilder(
             target_folder_path=self.target_folder_path,
@@ -359,6 +550,9 @@ class DocsCatalogBuildTask(StandardTask):
     own self-contained site, so it can still be built and read alone, and a
     generated index ties them together with the dependency order the
     catalog already declares.
+
+    ``--with-state`` also collects every project's live state, which turns
+    that index into the cockpit of the platform.
     """
 
     init_params: ClassVar[list[str | ExecutionParameterDefinition]] = [
@@ -366,6 +560,10 @@ class DocsCatalogBuildTask(StandardTask):
         ExecutionParameterDefinition(name="target", mandatory=False),
         ExecutionParameterDefinition(name="environment", mandatory=False),
         ExecutionParameterDefinition(name="base_url", mandatory=False),
+        ExecutionParameterDefinition(
+            name="with_state", mandatory=False, data_type="bool"
+        ),
+        *STATE_INIT_PARAMS,
     ]
     run_params: ClassVar[list[str | ExecutionParameterDefinition]] = []
 
@@ -375,6 +573,9 @@ class DocsCatalogBuildTask(StandardTask):
         target: str | None = None,
         environment: str | None = None,
         base_url: str | None = None,
+        with_state: bool = False,
+        profile_name: str | None = None,
+        history_runs: int | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -383,6 +584,9 @@ class DocsCatalogBuildTask(StandardTask):
         )
         self.environment = environment
         self.base_url = base_url
+        self.with_state = bool(with_state)
+        self.profile_name = profile_name
+        self.history_runs = history_runs
         self.target_folder_path = (
             os.path.abspath(target)
             if target is not None
@@ -392,15 +596,20 @@ class DocsCatalogBuildTask(StandardTask):
             )
         )
 
-    def run(self, **kwargs: Any) -> bool:
-        """Build every catalogued project and the index linking them."""
-        catalog = NldProjectCatalog.from_yaml(root_path=self.catalog_folder_path)
+    def build_platform(
+        self,
+        state_source: str,
+    ) -> tuple[CatalogSiteBuilder, list[CatalogProjectBuild]]:
+        """Build every catalogued project and report what was built."""
         builder = CatalogSiteBuilder(
-            catalog=catalog,
+            catalog=NldProjectCatalog.from_yaml(root_path=self.catalog_folder_path),
             catalog_folder_path=self.catalog_folder_path,
             target_folder_path=self.target_folder_path,
             environment=self.environment,
             base_url=self.base_url,
+            state_source=state_source,
+            profile_name=self.profile_name,
+            runs_per_flow=self.history_runs,
         )
         builds = builder.build()
 
@@ -414,12 +623,129 @@ class DocsCatalogBuildTask(StandardTask):
         self.log_separator_line()
         self.log_info(f"({len(builds)} project(s))")
 
-        if builder.failures:
-            self.log_warn(
-                f"{len(builder.failures)} project(s) could not be documented:"
+        self._log_failures(
+            title="project(s) could not be documented",
+            failures=builder.failures,
+        )
+        self._log_failures(
+            title="project(s) have no live state",
+            failures=builder.state_failures,
+        )
+        self._log_state_targets(builder=builder)
+        return builder, builds
+
+    def _log_failures(
+        self,
+        title: str,
+        failures: list[CatalogProjectFailure],
+    ) -> None:
+        """List the projects something could not be done for, with the reason."""
+        if not failures:
+            return
+        self.log_warn(f"{len(failures)} {title}:")
+        for failure in failures:
+            self.log_warn(f"  {failure.name}: {failure.error}")
+
+    def _log_state_targets(
+        self,
+        builder: CatalogSiteBuilder,
+    ) -> None:
+        """Report each distinct target once, not once per project."""
+        reported: list[DocsStateTarget] = []
+        for collector in builder.collectors.values():
+            if collector.target not in reported:
+                reported.append(collector.target)
+                log_state_target(task=self, collector=collector)
+
+    def run(self, **kwargs: Any) -> bool:
+        """Build every catalogued project and the index linking them."""
+        self.build_platform(
+            state_source=STATE_SOURCE_FILE if self.with_state else STATE_SOURCE_NONE,
+        )
+        return True
+
+
+class DocsCatalogServeTask(DocsCatalogBuildTask):
+    """``nld docs catalog serve`` — the whole platform, with its live state.
+
+    The projects are loaded once, at start-up; one synchroniser then reads
+    their backends in turn, on the schedule and when the Admin page asks,
+    and every page reads what it stored.
+    """
+
+    init_params: ClassVar[list[str | ExecutionParameterDefinition]] = [
+        *DocsCatalogBuildTask.init_params,
+        *SERVER_INIT_PARAMS,
+    ]
+
+    def __init__(
+        self,
+        host: str = DEFAULT_HOST,
+        port: int = DEFAULT_PORT,
+        no_state: bool = False,
+        open_browser: bool = False,
+        sync_interval: int | None = None,
+        state_store: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.host = host
+        self.port = port
+        self.no_state = bool(no_state)
+        self.open_browser = bool(open_browser)
+        self.sync_interval = sync_interval
+        self.state_store = state_store
+
+    def create_server(self) -> DocsServer:
+        """Build the platform and return the server of all its projects."""
+        builder, builds = self.build_platform(
+            state_source=STATE_SOURCE_NONE if self.no_state else STATE_SOURCE_API,
+        )
+        collectors: dict[str, StateCollect] = {
+            build.name: builder.collectors[build.name].collect
+            for build in builds
+            if build.name in builder.collectors
+        }
+        synchronizer = (
+            create_state_synchronizer(
+                task=self,
+                collectors=collectors,
+                state_store=self.state_store,
+                default_store_path=default_state_store_path(
+                    root_folder_path=self.execution_context.get_nld_root_folder_path(),
+                    environment=self.environment,
+                    profile_name=self.profile_name,
+                    prefix="catalog-",
+                ),
+                sync_interval=self.sync_interval,
             )
-            for failure in builder.failures:
-                self.log_warn(f"  {failure.name}: {failure.error}")
+            if collectors
+            else None
+        )
+        project_sites: dict[str, DocsServedSite] = {
+            build.folder: DocsServedSite(
+                snapshot=builder.snapshots[build.name],
+                synchronizer=synchronizer if build.name in collectors else None,
+                state_key=build.name,
+            )
+            for build in builds
+        }
+        return DocsServer(
+            site_folder_path=self.target_folder_path,
+            project_sites=project_sites,
+            synchronizer=synchronizer,
+            host=self.host,
+            port=self.port,
+        )
+
+    def run(self, **kwargs: Any) -> bool:
+        """Serve the platform until the process is interrupted."""
+        serve_until_interrupted(
+            task=self,
+            server=self.create_server(),
+            exposes_state=not self.no_state,
+            open_browser=self.open_browser,
+        )
         return True
 
 

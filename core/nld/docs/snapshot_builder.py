@@ -38,6 +38,13 @@ from nld.docs.models import (
     DocsUsageReference,
     ProjectSnapshot,
 )
+from nld.docs.schedule_description import (
+    build_scheduling_issues,
+    collect_next_runs,
+    collect_scheduling_findings,
+    describe_predecessor,
+    describe_schedule,
+)
 from nld.docs.source_index import EntitySourceIndex
 from nld.flow.definition import DataFlowDefinition
 from nld.flow.graph import DataFlowGraph
@@ -59,8 +66,8 @@ from nld.scheduling import (
     SchedulingPolicy,
     SchedulingResolver,
 )
-from nld.service import EntityTypeNames
-from nld.structure import Field, Structure
+from nld.service import EntityReferenceValidator, EntityTypeNames
+from nld.structure import Field, Structure, StructureAudit
 from nld.task.context import NldExecutionContext
 
 DOCUMENTED_ENTITY_TYPES: tuple[str, ...] = (
@@ -90,6 +97,16 @@ def _dump(model: Any) -> dict[str, Any]:
         mode="json",
         exclude_none=True,
     )
+    return dumped
+
+
+def _dump_attributes(model: Any) -> dict[str, Any]:
+    """Serialise an entity with every attribute, unset ones included.
+
+    An entity page lists all the attributes of its entity, those its YAML
+    leaves to their default too, under the names its YAML uses.
+    """
+    dumped: dict[str, Any] = model.model_dump(mode="json", by_alias=True)
     return dumped
 
 
@@ -193,28 +210,6 @@ def _build_structure_fields(structure: Structure) -> list[DocsFieldSummary]:
     return summaries
 
 
-def _reference_exists(
-    reference: str,
-    namespace: str,
-    known_ids: set[str],
-) -> bool:
-    """Whether an entity reference resolves, relative or fully qualified.
-
-    A reference written inside a namespace may name a sibling by its bare
-    name, so it resolves against the declaring namespace and then up its
-    hierarchy, the way the registry resolves it - checking the fully
-    qualified form alone reports every relative reference as broken.
-    """
-    if reference in known_ids:
-        return True
-    for level in reversed(NldNamespace(namespace).hierarchy):
-        if level.is_root:
-            continue
-        if f"{level}.{reference}" in known_ids:
-            return True
-    return False
-
-
 class ProjectSnapshotBuilder:
     """Builds the whole-project document the docs UI renders.
 
@@ -229,6 +224,7 @@ class ProjectSnapshotBuilder:
         execution_context: NldExecutionContext,
         environment: str | None = None,
         external_structures: dict[str, str] | None = None,
+        upstream_graphs: dict[str, dict[str, SchedulingGraph]] | None = None,
     ) -> None:
         self.execution_context = execution_context
         self.environment = environment
@@ -236,6 +232,10 @@ class ProjectSnapshotBuilder:
         # platform build can know this; a single project cannot tell a
         # reference produced upstream from one produced nowhere.
         self.external_structures = external_structures or {}
+        # Environment -> nld project name -> its resolved scheduling graph.
+        # Only a catalog build has them: they give the calendar of a task
+        # that waits for another product's task.
+        self.upstream_graphs = upstream_graphs or {}
         self.registry = execution_context.entity_registry
         self.project = execution_context.project
         self.source_index = EntitySourceIndex()
@@ -260,11 +260,7 @@ class ProjectSnapshotBuilder:
         entities = self._build_other_entities(usages=usages)
         namespaces = self._build_namespaces()
         terms = self._build_terms()
-        self._collect_reference_issues(
-            structures=structures,
-            flows=flows,
-            usages=usages,
-        )
+        self._collect_reference_issues(usages=usages)
 
         counts: dict[str, int] = {
             EntityTypeNames.STRUCTURE: len(structures),
@@ -274,12 +270,17 @@ class ProjectSnapshotBuilder:
             counts[entity_type] = len(entity_list)
         counts["namespace"] = len(namespaces)
 
+        now = datetime.datetime.now(tz=datetime.UTC)
         return ProjectSnapshot(
             schema_version=SNAPSHOT_SCHEMA_VERSION,
             meta=DocsSnapshotMeta(
-                generated_at=datetime.datetime.now(tz=datetime.UTC),
+                generated_at=now,
                 generator_version=_generator_version(),
                 environment=self.environment,
+                next_runs=collect_next_runs(
+                    flows=flows,
+                    after=now,
+                ),
             ),
             project=self._build_project_summary(),
             namespaces=namespaces,
@@ -350,6 +351,7 @@ class ProjectSnapshotBuilder:
         """Describe the project itself, credentials excluded."""
         return DocsProjectSummary(
             name=self.project.name,
+            display_name=self.project.display_name,
             version=self.project.version,
             entity_path=self.project.entity_path,
             default_environment=self.project.environments.default,
@@ -478,6 +480,7 @@ class ProjectSnapshotBuilder:
                 graph=graph,
                 structure_id=node_id,
             )
+            location = self._structure_location(namespace=namespace)
             summaries.append(
                 DocsStructureSummary(
                     entity_type=EntityTypeNames.STRUCTURE,
@@ -495,6 +498,8 @@ class ProjectSnapshotBuilder:
                     documentation=documentation,
                     structure_type=structure.structure_type,
                     connector_type=structure.connector_type,
+                    database_name=location[0],
+                    schema_name=location[1],
                     short_name=structure.short_name,
                     short_description=structure.short_description,
                     tags=structure.get_all_tags(),
@@ -545,6 +550,19 @@ class ProjectSnapshotBuilder:
             )
 
         return sorted(summaries, key=lambda summary: summary.node_id)
+
+    def _structure_location(self, namespace: str) -> tuple[str | None, str | None]:
+        """Return the database and schema a namespace's structures live in.
+
+        Two projects of a platform may each declare one table, the one that
+        writes it and one that reads it: where it lives is what tells them
+        apart from two tables of the same name. Unmapped, it is unknown.
+        """
+        config = self.project.structure_namespace_config
+        mapping = config.find_mapping(namespace=namespace) if config else None
+        if mapping is None:
+            return None, None
+        return mapping.database_name, mapping.schema_name
 
     def _collect_structure_models(self) -> dict[str, list[dict[str, Any]]]:
         """Index the declared same-layer links, keyed by structure id.
@@ -683,10 +701,13 @@ class ProjectSnapshotBuilder:
         but no file is rendered from its metadata. A rendering failure is
         reported on the page rather than failing the build.
         """
+        # The layout decides where a namespace's files live: without it, a
+        # project in namespace folders has every file looked up elsewhere.
         sql_file_path = try_resolve_sql_file_path(
             entities_root_folder_path=self.project.entities_root_folder_path,
             namespace=namespace,
             flow_name=flow_definition.name,
+            entity_layout=self.project.entity_layout,
         )
         if sql_file_path is not None:
             relative_path = relative_to_root(
@@ -733,7 +754,10 @@ class ProjectSnapshotBuilder:
         Besides what the task declares, each environment carries the upstream
         tasks the ``SchedulingResolver`` settles on and the retry budget the
         ``SchedulingPolicy`` resolves, so the page shows what the scheduler
-        will actually do rather than only what was written.
+        will actually do rather than only what was written. It also carries
+        what ``nld scheduling info`` derives (the calendar, the rule and the
+        cadence), and the findings of ``nld scheduling validate`` become
+        ``scheduling`` issues.
         """
         flow_task_dict = self.registry.get_flow_task_dict()
         policy = SchedulingPolicy(
@@ -753,6 +777,19 @@ class ProjectSnapshotBuilder:
         graphs, resolution_errors = self._resolve_scheduling_graphs(
             environment_names=environment_names,
         )
+        environments_config = self.project.environments
+        findings = {
+            environment_name: collect_scheduling_findings(
+                graph=graph,
+                environment=environment_name,
+                registry=self.registry,
+                timezone=environments_config.get_scheduling_timezone(
+                    environment_name,
+                ),
+                upstream_graphs=self.upstream_graphs.get(environment_name),
+            )
+            for environment_name, graph in graphs.items()
+        }
 
         collected: dict[str, list[DocsFlowScheduleSummary]] = {}
         for namespaced in flow_task_dict.values():
@@ -766,6 +803,7 @@ class ProjectSnapshotBuilder:
                     else {}
                 )
                 frequency = flow_task.resolved_frequency(environment_name)
+                graph = graphs.get(environment_name)
                 collected.setdefault(flow_reference, []).append(
                     DocsFlowScheduleSummary(
                         environment=environment_name,
@@ -778,7 +816,7 @@ class ProjectSnapshotBuilder:
                             for predecessor in trigger_payload.get("predecessors", [])
                         ],
                         resolved_predecessors=self._resolved_predecessors(
-                            graph=graphs.get(environment_name),
+                            graph=graph,
                             task_id=namespaced.id,
                             task_flow_ids=task_flow_ids,
                         ),
@@ -789,8 +827,32 @@ class ProjectSnapshotBuilder:
                         params=flow_task.merged_params(environment_name),
                         max_attempts=resolved_attempts.value,
                         max_attempts_origin=resolved_attempts.origin,
+                        timezone=environments_config.get_scheduling_timezone(
+                            environment_name,
+                        ),
+                        resolved=(
+                            describe_schedule(
+                                graph=graph,
+                                node_id=namespaced.id,
+                                enabled=environment.enabled,
+                                declared=frequency,
+                                findings=findings.get(environment_name, []),
+                            )
+                            if graph is not None
+                            else None
+                        ),
                     )
                 )
+        self._issues.extend(
+            build_scheduling_issues(
+                findings=[
+                    finding
+                    for environment_name in sorted(findings)
+                    for finding in findings[environment_name]
+                ],
+                task_flow_ids=task_flow_ids,
+            )
+        )
         return collected
 
     def _resolve_scheduling_graphs(
@@ -802,6 +864,8 @@ class ProjectSnapshotBuilder:
         A scheduling error in one environment is reported on that
         environment's rows instead of failing the whole build: the
         documentation of a broken project is exactly when a reader needs it.
+        Crons are evaluated in the environment's scheduling timezone, and an
+        external predecessor gets its calendar from the catalog's graphs.
         """
         graphs: dict[str, SchedulingGraph] = {}
         errors: dict[str, str] = {}
@@ -809,6 +873,10 @@ class ProjectSnapshotBuilder:
             resolver = SchedulingResolver(
                 environment=environment_name,
                 registry=self.registry,
+                timezone=self.project.environments.get_scheduling_timezone(
+                    environment_name,
+                ),
+                upstream_graphs=self.upstream_graphs.get(environment_name),
             )
             try:
                 graphs[environment_name] = resolver.resolve()
@@ -832,12 +900,12 @@ class ProjectSnapshotBuilder:
         """Read the upstream tasks of one node out of a resolved graph."""
         if graph is None or not graph.has_node(task_id):
             return []
-        nodes_by_id = {node["id"]: node for node in graph.serialize_nodes()}
         return [
-            DocsResolvedPredecessor(
-                task_id=upstream_id,
+            describe_predecessor(
+                graph=graph,
+                task_id=task_id,
+                upstream_id=upstream_id,
                 flow_id=task_flow_ids.get(upstream_id),
-                external=bool(nodes_by_id.get(upstream_id, {}).get("external", False)),
             )
             for upstream_id in graph.upstream_node_ids(task_id)
         ]
@@ -980,6 +1048,20 @@ class ProjectSnapshotBuilder:
                 )
         return usages
 
+    def _resolve_audit_sensitive_columns(
+        self,
+        audit: StructureAudit,
+    ) -> set[str] | None:
+        """Names of the sensitive columns of the audited structure, None if unknown."""
+        try:
+            namespaced = self.registry.get_structure(
+                entity_key=audit.structure.entity_name,
+                namespace=str(audit.structure.namespace),
+            )
+        except RuntimeError:
+            return None
+        return set(namespaced.model.get_sensitive_field_names())
+
     def _build_other_entities(
         self,
         usages: dict[str, dict[str, list[DocsUsageReference]]],
@@ -1008,6 +1090,22 @@ class ProjectSnapshotBuilder:
                         namespace=namespace_key,
                         name=name,
                     )
+                    payload_model = model
+                    hide_source = False
+                    if entity_type == EntityTypeNames.STRUCTURE_AUDIT:
+                        sensitive = self._resolve_audit_sensitive_columns(
+                            audit=model,
+                        )
+                        if sensitive is None:
+                            # Fail closed: an unknown structure masks every column.
+                            sensitive = set(model.get_column_names())
+                        if sensitive:
+                            payload_model = model.mask_sensitive_values(
+                                sensitive_columns=sensitive,
+                            )
+                        hide_source = bool(
+                            model.get_columns_holding_values(column_names=sensitive)
+                        )
                     summaries.append(
                         DocsEntitySummary(
                             entity_type=entity_type,
@@ -1023,12 +1121,14 @@ class ProjectSnapshotBuilder:
                             ),
                             category=entity_definition.category or "",
                             description=self._describe(model=model),
-                            payload=_dump(model=model),
+                            payload=_dump_attributes(model=payload_model),
                             source_path=self._relative_source_path(
                                 source_file=source_file,
                             ),
                             source_text=(
-                                source_file.text if source_file is not None else None
+                                source_file.text
+                                if source_file is not None and not hide_source
+                                else None
                             ),
                             documentation=(
                                 self.documentation_collector.entity_documentation(
@@ -1048,98 +1148,33 @@ class ProjectSnapshotBuilder:
 
     def _collect_reference_issues(
         self,
-        structures: list[DocsStructureSummary],
-        flows: list[DocsFlowSummary],
         usages: dict[str, dict[str, list[DocsUsageReference]]],
     ) -> None:
         """Record the cross-references that point at nothing.
 
-        The registry loads assets without checking what they point at, so a
-        renamed structure leaves flows and model links dangling until a run
-        fails. ``nld docs check`` reports them from the repository alone.
+        The reference check belongs to ``EntityReferenceValidator``, which
+        ``nld flow validate`` runs as well, so the two gates cannot drift;
+        the docs only turn its findings into issues. A finding naming
+        another catalogued project is an external reference, any other one
+        is broken.
         """
-        structure_ids = {structure.node_id for structure in structures}
-
-        def unresolved(
-            asset: str,
-            reference: str,
-            message: str,
-        ) -> None:
-            """Record a reference this project cannot resolve on its own.
-
-            Resolved by another catalogued project it is external and
-            expected - a refined layer reading its acquisition layer is
-            the normal shape of a platform. Resolved nowhere it is broken.
-
-            A project built without a catalog has no way to know of the
-            other projects, so every unresolved reference is broken there:
-            a standalone project keeps its strict gate, and a platform one
-            earns the distinction by naming its catalog.
-            """
-            owner = self.external_structures.get(reference)
-            if owner is not None:
-                self._issues.append(
-                    DocsIssue(
-                        kind=ISSUE_KIND_EXTERNAL_REFERENCE,
-                        asset=asset,
-                        message=f"{message}, declared by project '{owner}'",
-                        reference=reference,
-                    )
-                )
-                return
+        validator = EntityReferenceValidator(
+            registry=self.registry,
+            external_structures=self.external_structures,
+        )
+        for finding in validator.validate():
             self._issues.append(
                 DocsIssue(
-                    kind=ISSUE_KIND_BROKEN_REFERENCE,
-                    asset=asset,
-                    message=f"{message}, which does not exist",
-                    reference=reference,
+                    kind=(
+                        ISSUE_KIND_EXTERNAL_REFERENCE
+                        if finding.external_project is not None
+                        else ISSUE_KIND_BROKEN_REFERENCE
+                    ),
+                    asset=finding.get_subject(),
+                    message=finding.message,
+                    reference=finding.reference,
                 )
             )
-
-        for flow in flows:
-            if flow.target_structure and not _reference_exists(
-                reference=flow.target_structure,
-                namespace=flow.namespace,
-                known_ids=structure_ids,
-            ):
-                unresolved(
-                    asset=f"flow:{flow.node_id}",
-                    reference=flow.target_structure,
-                    message=f"target structure '{flow.target_structure}'",
-                )
-            for predecessor in flow.predecessors:
-                if not _reference_exists(
-                    reference=predecessor.full_path,
-                    namespace=flow.namespace,
-                    known_ids=structure_ids,
-                ):
-                    unresolved(
-                        asset=f"flow:{flow.node_id}",
-                        reference=predecessor.full_path,
-                        message=(
-                            f"predecessor '{predecessor.name}' points at "
-                            f"'{predecessor.full_path}'"
-                        ),
-                    )
-
-        for namespaced in self.registry.get_structure_model_dict().values():
-            model_id = namespaced.id
-            for link_name, link in namespaced.model.links.items():
-                for side_reference in (
-                    str(link.left_structure),
-                    str(link.right_structure),
-                ):
-                    if _reference_exists(
-                        reference=side_reference,
-                        namespace=str(namespaced.namespace),
-                        known_ids=structure_ids,
-                    ):
-                        continue
-                    unresolved(
-                        asset=f"structure_model:{model_id}",
-                        reference=side_reference,
-                        message=(f"link '{link_name}' references '{side_reference}'"),
-                    )
 
         template_accessors = (
             (EntityTypeNames.FIELD_TEMPLATE, self.registry.get_field_template_dict),

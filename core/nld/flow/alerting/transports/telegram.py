@@ -1,8 +1,6 @@
 from collections.abc import Mapping
 from typing import Any, ClassVar
 
-import requests
-
 from nld.flow.alerting.env_var import transport_env_var
 from nld.flow.alerting.models import FlowAlert, FlowAlertLevel
 from nld.flow.alerting.transports.base import FlowAlertTransport
@@ -132,19 +130,29 @@ class TelegramAlertTransport(FlowAlertTransport):
         )
 
     @property
+    def secret_values(self) -> tuple[str, ...]:
+        """The bot token, a path segment of every bot API URL."""
+        return (self._bot_token,)
+
+    @property
     def send_message_url(self) -> str:
         """The bot API endpoint the alert is posted to."""
         return f"{self._api_base_url}/bot{self._bot_token}/sendMessage"
 
+    @property
+    def display_url(self) -> str:
+        """The bot API endpoint with the bot token masked."""
+        return f"{self._api_base_url}/bot***/sendMessage"
+
     def send(self, alert: FlowAlert) -> None:
-        response = requests.post(
+        self.post_json(
             self.send_message_url,
-            json={
+            payload={
                 "chat_id": self.chat_id,
                 "text": build_telegram_text(alert=alert),
                 "parse_mode": "HTML",
                 "disable_web_page_preview": True,
             },
-            timeout=self._timeout_seconds,
+            timeout_seconds=self._timeout_seconds,
+            display_url=self.display_url,
         )
-        response.raise_for_status()

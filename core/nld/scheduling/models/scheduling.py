@@ -42,8 +42,10 @@ class FlowTask(NldNamedBaseModel):
 
     ``frequency`` is the intended execution cadence of the scheduled asset. It
     is first-class metadata rather than something read back from the trigger,
-    because a flow-triggered asset has no cron to read and a cron says when a
-    run fires, not the cadence consumers are promised.
+    because a cron says when a run fires, not the cadence consumers are
+    promised. It stays declared: nld derives the cadence the task actually
+    runs at from its trigger (its cron, or its predecessors' cadences for a
+    flow trigger), and ``nld scheduling validate`` compares the two.
 
     ``max_attempts`` overrides the namespace-level retry budget for this task
     alone; left unset, the namespace default applies (see

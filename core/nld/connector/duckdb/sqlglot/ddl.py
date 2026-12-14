@@ -112,6 +112,26 @@ class DuckDBSqlglotDDLBuilder(BaseSqlglotDDLBuilder):
             f"WHERE schema_name = {schema_lit})"
         )
 
+    def build_raise_if_table_has_rows(
+        self,
+        schema: str,
+        table: str,
+        message: str,
+    ) -> str:
+        """Build a query that raises ``message`` when the table has rows.
+
+        DuckDB runs no DDL conditionally, so a deploy step that only
+        holds on an empty table is guarded by this query beforehand.
+        """
+        table_ref = quoted_table(
+            schema=schema,
+            table=table,
+        ).sql(dialect=self._dialect)
+        return (
+            f"SELECT CASE WHEN EXISTS (SELECT 1 FROM {table_ref}) "
+            f"THEN error({self._literal(message)}) END"
+        )
+
     # ------------------------------------------------------------------
     # Catalog queries — the builder owns every catalog query the
     # structure reader runs (the PostgreSQL principle).

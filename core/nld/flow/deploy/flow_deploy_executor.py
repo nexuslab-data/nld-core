@@ -37,6 +37,7 @@ from nld.flow.deploy.flow_deploy_metadata_models import (
     FlowDeployMetadataRow,
 )
 from nld.flow.task.data_flow_executor import DataFlowExecutor
+from nld.governance.masking import MaskingPolicyResolver
 from nld.parameters.execution_params_def import ExecutionParameterDefinition
 from nld.pydantic import build_entity_key
 from nld.service import EntityTypeNames
@@ -157,6 +158,10 @@ class FlowDeployExecutor(StandardTask):
     changes shape and records state — repopulating data is the
     separate reload concern.
 
+    A flow recorded as REMOVED is retired: a REMOVED event is appended
+    to ``_nld_flow_history`` and its ``_nld_flow_state`` row is deleted.
+    Its target table or view is never dropped.
+
     The executor is intentionally **planning-agnostic**: it never calls
     the planner. Producing the change set is the orchestrator's
     responsibility (see ``FlowDeployTask``).
@@ -198,9 +203,14 @@ class FlowDeployExecutor(StandardTask):
                 open_connection=True,
             ),
         )
+        # The planner already checked the backend tables it touched:
+        # the change set carries that memory, so the run checks each
+        # table once across planning and applying.
+        self._ensured_backend_tables = change_set.ensured_backend_tables
         if self._metadata_manager is None:
             self._metadata_manager = FlowDeployMetadataManager(
                 connector=self._metadata_backend_connector,
+                ensured_backend_tables=self._ensured_backend_tables,
             )
 
         metadata_schema = self._metadata_backend_connector.get_active_schema()
@@ -212,10 +222,14 @@ class FlowDeployExecutor(StandardTask):
         self._metadata_schema = metadata_schema
         self._structure_metadata_manager = StructureMetadataBackendManager(
             metadata_connector=self._metadata_backend_connector,
+            ensured_backend_tables=self._ensured_backend_tables,
         )
         self._deploy_target_factory = deploy_target_factory
         self.execution_context.load_entities(
-            entity_types=[EntityTypeNames.DATA_FLOW_DEFINITION]
+            entity_types=[
+                EntityTypeNames.DATA_FLOW_DEFINITION,
+                EntityTypeNames.MASKING_POLICY,
+            ],
         )
 
     @property
@@ -234,6 +248,10 @@ class FlowDeployExecutor(StandardTask):
                 metadata_schema=self._metadata_schema,
                 variables=resolve_variables(
                     project_variables=self.execution_context.project.variables,
+                ),
+                ensured_backend_tables=self._ensured_backend_tables,
+                masking_policy_resolver=MaskingPolicyResolver(
+                    registry=self.execution_context.entity_registry,
                 ),
             )
         return self._deploy_target_factory
@@ -264,6 +282,7 @@ class FlowDeployExecutor(StandardTask):
         deployment_id = str(uuid.uuid4())
         lock_manager = DeploymentLockManager(
             connector=self._metadata_backend_connector,
+            ensured_backend_tables=self._ensured_backend_tables,
         )
         with lock_manager.hold(
             metadata_schema=self._metadata_schema,
@@ -310,6 +329,7 @@ class FlowDeployExecutor(StandardTask):
             )
             DeploymentScopeManager(
                 connector=self._metadata_backend_connector,
+                ensured_backend_tables=self._ensured_backend_tables,
             ).record(
                 metadata_schema=self._metadata_schema,
                 row=DeploymentScopeRow.build(
@@ -419,16 +439,22 @@ class FlowDeployExecutor(StandardTask):
                     flow_name=entry.flow_name,
                 )
 
-                # Skip unchanged or removed flows
-                if entry.action in (
-                    FlowDeployAction.UNCHANGED,
-                    FlowDeployAction.REMOVED,
-                ):
+                # Skip unchanged flows
+                if entry.action == FlowDeployAction.UNCHANGED:
                     result.skipped[flow_key] = f"{entry.action} (no action needed)"
                     self._record_flow_change(
                         deployment_id=deployment_id,
                         entry=entry,
                         status="skipped",
+                    )
+                    continue
+
+                # Retire the deploy record of removed flows
+                if entry.action == FlowDeployAction.REMOVED:
+                    self._retire_removed_flow(
+                        entry=entry,
+                        result=result,
+                        deployment_id=deployment_id,
                     )
                     continue
 
@@ -599,6 +625,57 @@ class FlowDeployExecutor(StandardTask):
         self.log_info(f"Flow '{flow_key}' deployed successfully")
 
         return flow_history_id
+
+    def _retire_removed_flow(
+        self,
+        entry: FlowChangeEntry,
+        result: FlowDeployResult,
+        deployment_id: str,
+    ) -> None:
+        """Retire the deploy record of a flow removed from the assets.
+
+        The flow's target table or view is never dropped. A retirement
+        failure fails that flow only: a removed flow has no dependents.
+        """
+        flow_key = self._build_flow_key(
+            namespace=entry.namespace,
+            flow_name=entry.flow_name,
+        )
+        try:
+            flow_history_id = self._record_flow_retirement(
+                entry=entry,
+                run_deployment_id=deployment_id,
+            )
+        except Exception as exc:
+            result.failed[flow_key] = str(exc)
+            self.log_error(f"Flow '{flow_key}' retirement failed: {exc}")
+            self._record_flow_change(
+                deployment_id=deployment_id,
+                entry=entry,
+                status="failed",
+                error_message=str(exc),
+            )
+            return
+
+        if flow_history_id is None:
+            result.skipped[flow_key] = "REMOVED (no deploy state row left)"
+            self._record_flow_change(
+                deployment_id=deployment_id,
+                entry=entry,
+                status="skipped",
+            )
+            return
+
+        result.deployed.append(entry)
+        self.log_info(
+            f"Flow '{flow_key}' retired: deploy record removed, its target is kept"
+        )
+        self._record_flow_change(
+            deployment_id=deployment_id,
+            entry=entry,
+            status="success",
+            flow_history_id=flow_history_id,
+        )
 
     @staticmethod
     def _claiming_renames_for(
@@ -952,6 +1029,7 @@ class FlowDeployExecutor(StandardTask):
 
         change_log_manager = DeploymentChangeLogManager(
             connector=self._metadata_backend_connector,
+            ensured_backend_tables=self._ensured_backend_tables,
         )
         change_log_manager.ensure_table(
             metadata_schema=self._metadata_schema,
@@ -1111,6 +1189,60 @@ class FlowDeployExecutor(StandardTask):
         )
 
         return deployment_id
+
+    def _record_flow_retirement(
+        self,
+        entry: FlowChangeEntry,
+        run_deployment_id: str,
+    ) -> str | None:
+        """Append a REMOVED event to the flow history and delete the state row.
+
+        The history row is written first so that a failure between the
+        two writes leaves the state row in place (the next deploy
+        retries) and never loses the audit record.
+
+        Returns:
+            The history deployment_id, or None when there is no state
+            row left to retire.
+        """
+        if self._metadata_manager is None or self._metadata_schema is None:
+            return None
+
+        state_row = self._metadata_manager.read_state_row(
+            metadata_schema=self._metadata_schema,
+            flow_name=entry.flow_name,
+            namespace=entry.namespace,
+        )
+        if state_row is None:
+            return None
+
+        history_id = str(uuid.uuid4())
+        self._metadata_manager.write_history_record(
+            metadata_schema=self._metadata_schema,
+            record=FlowDeployHistoryRow(
+                deployment_id=history_id,
+                uid=state_row.uid,
+                namespace=state_row.namespace,
+                flow_name=state_row.flow_name,
+                deployed_at=get_current_datetime(),
+                flow_definition_hash=state_row.flow_definition_hash,
+                flow_sql_hash=state_row.flow_sql_hash,
+                flow_yaml_hash=state_row.flow_yaml_hash,
+                flow_python_hash=state_row.flow_python_hash,
+                flow_yaml_snapshot=state_row.flow_yaml_snapshot,
+                target_structure_hash=state_row.target_structure_hash,
+                diff_action=str(FlowDeployAction.REMOVED),
+                run_deployment_id=run_deployment_id,
+                predecessor_hashes=state_row.predecessor_hashes,
+                previous_deployment_id=state_row.deployment_id,
+            ),
+        )
+        self._metadata_manager.delete_state_row(
+            metadata_schema=self._metadata_schema,
+            namespace=state_row.namespace,
+            flow_name=state_row.flow_name,
+        )
+        return history_id
 
     def _resolve_flow_identity(
         self,

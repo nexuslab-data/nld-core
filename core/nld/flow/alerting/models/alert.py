@@ -50,8 +50,8 @@ class FlowAlert(NldBaseModel):
         """What the alert is about, as a reader knows it.
 
         The flow's dotted identity for an execution, e.g.
-        ``hltb.refinement.refined_video_games_hltb_game``; the command line
-        otherwise, e.g. ``nld flow deploy --namespace hltb``.
+        ``sales.refinement.refined_orders``; the command line otherwise,
+        e.g. ``nld flow deploy --namespace sales``.
         """
         if self.flow_name is not None and self.flow_namespace is not None:
             return f"{self.flow_namespace}.{self.flow_name}"

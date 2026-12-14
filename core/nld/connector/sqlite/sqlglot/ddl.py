@@ -192,9 +192,8 @@ class SQLiteSqlglotDDLBuilder(BaseSqlglotDDLBuilder):
     ) -> str:
         """Build an ALTER TABLE ADD COLUMN statement.
 
-        SQLite refuses NOT NULL without a default on ADD COLUMN, since the
-        existing rows would have nothing to put there. The deploy resolves a
-        mandatory new column through a rebuild instead.
+        SQLite refuses NOT NULL without a default when the table has rows,
+        since they would have nothing to put there.
         """
         default_clause = self._default_clause(default_value)
         not_null_clause = " NOT NULL" if not_null else ""

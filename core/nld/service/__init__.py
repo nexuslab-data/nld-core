@@ -20,8 +20,17 @@ from .nld_entity_registry import (
     EntityTypeNames,
     NldEntityRegistry,
 )
+from .reference_validator import (
+    ASSET_TYPE_FLOW,
+    ASSET_TYPE_STRUCTURE_MODEL,
+    EntityReferenceValidationFinding,
+    EntityReferenceValidator,
+    reference_exists,
+)
 
 __all__ = [
+    "ASSET_TYPE_FLOW",
+    "ASSET_TYPE_STRUCTURE_MODEL",
     "AmbiguousEntityException",
     "ENTITY_CATEGORIES",
     "ENTITY_CATEGORY_CONFIGURATION",
@@ -32,9 +41,12 @@ __all__ = [
     "EntityDefinition",
     "EntityDefinitionWrapper",
     "EntityProvider",
+    "EntityReferenceValidationFinding",
+    "EntityReferenceValidator",
     "EntityTypeNames",
     "FileOutputService",
     "NamespaceFolderConflictException",
     "NldEntityRegistry",
     "read_entities_from_local_directory",
+    "reference_exists",
 ]

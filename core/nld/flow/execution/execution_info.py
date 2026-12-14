@@ -174,6 +174,30 @@ class FlowStepExecutionInfo(NldBaseModel):
 
 
 class FlowExecutionInfo(NldBaseModel):
+    """The record of one execution of a flow.
+
+    Besides what the run did, it records the period the execution serves
+    (ADR 0007): ``period_key`` is the key of that period in the calendar of
+    the flow's scheduling (``2026-12-13`` for a daily calendar, ``2026-W50``
+    for a weekly one), and ``scheduled_at`` the tick that serves it. Both
+    are None when no period applies, and ``scheduled_at`` alone is None
+    when the period is known without a tick, as for a period that comes
+    from a declared frequency.
+
+    Example:
+        >>> info = FlowExecutionInfo(
+        ...     flow_uid="0b6c",
+        ...     flow_namespace="sales",
+        ...     flow_name="load_orders",
+        ...     flow_instance_name="load_orders",
+        ...     requestor="cli",
+        ...     data_load_strategy="DELTA",
+        ...     period_key="2026-12-13",
+        ... )
+        >>> info.period_key, info.scheduled_at
+        ('2026-12-13', None)
+    """
+
     model_config = ConfigDict(
         json_schema_extra={
             "business_key": {
@@ -198,6 +222,8 @@ class FlowExecutionInfo(NldBaseModel):
     previous_layer_last_updated_at: datetime.datetime | None = None
     source_extracted_at: datetime.datetime | None = None
     source_last_updated_at: datetime.datetime | None = None
+    period_key: str | None = None
+    scheduled_at: datetime.datetime | None = None
     steps: list[FlowStepExecutionInfo] | None = None
 
     def update_execution_status_to_completed(self, with_warning: bool = False) -> None:

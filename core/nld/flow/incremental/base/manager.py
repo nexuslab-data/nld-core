@@ -4,8 +4,6 @@ import abc
 import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from sqlglot import exp
-
 from nld.connector.base.connector import DataConnector, SQLDataConnector
 from nld.exceptions import MissingMandatoryArgumentException
 from nld.flow.definition.flow_definition import DataFlowStructurePredecessor
@@ -28,6 +26,7 @@ from nld.parameters import (
 from nld.structure import Structure
 from nld.utils.datetime_util import get_current_datetime
 from nld.utils.mixin import NldMixIn
+from nld.utils.sqlglot.utils import SqlExpr
 
 if TYPE_CHECKING:
     from nld.flow.definition.flow_definition import DataFlowDefinition
@@ -787,7 +786,7 @@ class IncrementalStateManager[
         self,
         target_structure: Structure | None,
         dialect: str,
-    ) -> exp.Expression | None:
+    ) -> SqlExpr | None:
         """Return the condition selecting the target rows this run owns.
 
         Scoped write strategies delete the rows matching it before the

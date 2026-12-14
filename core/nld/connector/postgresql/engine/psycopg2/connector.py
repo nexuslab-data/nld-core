@@ -520,6 +520,16 @@ class Psycopg2SQLConnector(SQLDataConnector[Psycopg2SQLConnectionWrapper]):
         self.connection.rollback()
         self.connection.autocommit = self._autocommit_before_transaction
 
+    def set_session_read_only(self) -> bool:
+        """Let PostgreSQL itself refuse any write of this session.
+
+        Set between transactions and for the whole session, so it also
+        covers the statements a later transaction runs.
+        """
+        self.connection.rollback()
+        self.connection.set_session(readonly=True)
+        return True
+
     # DDL operations
 
     def truncate_table(self, table_path: str, **kwargs: Any) -> QueryExecResult:

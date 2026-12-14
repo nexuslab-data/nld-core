@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 from nld.pydantic.base_model import NldBaseModel
-from nld.structure.deploy.structure_diff import CharacterisationDiff, FieldDiff
+from nld.structure.deploy.structure_diff import (
+    CharacterisationDiff,
+    FieldDiff,
+    MaskingPolicyDiff,
+)
 from nld.utils import NldStrEnum
 
 
@@ -32,6 +36,7 @@ class StructureChangeEntry(NldBaseModel):
     ddl_statements: list[str] = []
     dependent_views: list[str] = []
     field_diffs: list[FieldDiff] = []
+    masking_policy_diffs: list[MaskingPolicyDiff] = []
     namespace: str
     planning_error: str | None = None
     structure_name: str

@@ -4,10 +4,10 @@ from typing import Any
 from sqlglot import exp
 
 from nld.utils.sqlglot.utils import (
+    SqlExpr,
     identifier_list,
     literal_list,
     quote_table,
-    quoted_table,
 )
 
 
@@ -152,7 +152,7 @@ class BaseSqlglotDMLBuilder:
                 f"to update. All columns are listed as key for update: {keys}"
             )
 
-        update_expressions: list[exp.Expression] = []
+        update_expressions: list[SqlExpr] = []
         for col in columns_to_update:
             if col in overrides:
                 update_expressions.append(
@@ -347,10 +347,28 @@ class BaseSqlglotDMLBuilder:
     # may override them (e.g. a different random-sampling expression) when its
     # engine needs it.
 
-    @staticmethod
-    def _audit_column(name: str) -> exp.Column:
-        """Quoted column reference used by the audit aggregates."""
-        return exp.Column(this=exp.to_identifier(name, quoted=True))
+    def _audit_identifier(self, name: str) -> exp.Identifier:
+        """Identifier used by the audit queries, quoted by default.
+
+        Override it where the deployed objects are not stored under their
+        lowercase name, e.g. Snowflake's upper-folded unquoted identifiers.
+        """
+        return exp.to_identifier(name, quoted=True)
+
+    def _audit_column(self, name: str) -> exp.Column:
+        """Column reference used by the audit aggregates."""
+        return exp.Column(this=self._audit_identifier(name))
+
+    def _audit_table(
+        self,
+        schema_name: str,
+        table_name: str,
+    ) -> exp.Table:
+        """Table reference used by the audit queries."""
+        return exp.Table(
+            this=self._audit_identifier(table_name),
+            db=self._audit_identifier(schema_name),
+        )
 
     def build_audit_source(
         self,
@@ -360,12 +378,15 @@ class BaseSqlglotDMLBuilder:
     ) -> exp.Expression:
         """Build the FROM source for audit queries.
 
-        Returns the quoted table reference, or — when ``sample_size`` is set —
+        Returns the table reference, or — when ``sample_size`` is set —
         a ``(SELECT * FROM <table> ORDER BY RANDOM() LIMIT N) AS src`` subquery.
         Override in a connector-specific builder to use an engine-native
         sampling clause (e.g. ``TABLESAMPLE``) or random function.
         """
-        table_expr = quoted_table(schema=schema_name, table=table_name)
+        table_expr = self._audit_table(
+            schema_name=schema_name,
+            table_name=table_name,
+        )
         if sample_size is None:
             return table_expr
         inner = (
@@ -392,9 +413,7 @@ class BaseSqlglotDMLBuilder:
         ``count(col) AS nn_<i>`` and ``count(DISTINCT col) AS dc_<i>``.
         """
         source = self.build_audit_source(schema_name, table_name, sample_size)
-        expressions: list[exp.Expression] = [
-            exp.alias_(exp.Count(this=exp.Star()), "total")
-        ]
+        expressions: list[SqlExpr] = [exp.alias_(exp.Count(this=exp.Star()), "total")]
         for index, name in enumerate(column_names):
             column = self._audit_column(name)
             expressions.append(exp.alias_(exp.Count(this=column.copy()), f"nn_{index}"))
@@ -423,7 +442,7 @@ class BaseSqlglotDMLBuilder:
         if not column_names:
             return ""
         source = self.build_audit_source(schema_name, table_name, sample_size)
-        expressions: list[exp.Expression] = []
+        expressions: list[SqlExpr] = []
         for index, name in enumerate(column_names):
             column = self._audit_column(name)
             expressions.append(exp.alias_(exp.Min(this=column.copy()), f"min_{index}"))
@@ -573,7 +592,7 @@ class BaseSqlglotDMLBuilder:
     def build_delete_where_query(
         self,
         table_path: str,
-        condition: exp.Expression,
+        condition: SqlExpr,
     ) -> str:
         """Build a DELETE removing the rows matching ``condition``.
 

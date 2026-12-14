@@ -35,6 +35,10 @@ class SnowflakeSqlglotDMLBuilder(BaseSqlglotDMLBuilder):
             f"WHERE {join_conditions}"
         )
 
+    def _audit_identifier(self, name: str) -> exp.Identifier:
+        """Unquoted audit identifier, resolved upper-folded like the DDL."""
+        return exp.to_identifier(name, quoted=False)
+
     def equality_clause(
         self,
         field: str,

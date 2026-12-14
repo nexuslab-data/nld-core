@@ -20,6 +20,7 @@ BIGQUERY_DEPLOY_CAPABILITIES = ConnectorDeployCapabilities(
         BIGQUERY_CONNECTOR_DEFINITION.comparable_data_type_aliases
     ),
     enforce_field_order_default=False,
+    masking_policies=False,
     rename_column_in_place=False,
     rename_table_in_place=False,
 )

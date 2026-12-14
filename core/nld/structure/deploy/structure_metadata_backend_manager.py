@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 from nld.connector.base.connector import SQLDataConnector
+from nld.deploy import EnsuredBackendTables
 from nld.exceptions import NldRuntimeException
 from nld.structure.deploy.structure_metadata_models import (
     StructureDeployRunRow,
@@ -31,9 +32,15 @@ class StructureMetadataBackendManager:
     def __init__(
         self,
         metadata_connector: SQLDataConnector[Any],
+        ensured_backend_tables: EnsuredBackendTables | None = None,
     ) -> None:
         self._connector = metadata_connector
         self._model_manager = metadata_connector.get_model_manager()
+        self._ensured_backend_tables = (
+            ensured_backend_tables
+            if ensured_backend_tables is not None
+            else EnsuredBackendTables()
+        )
 
     def ensure_metadata_tables(
         self,
@@ -41,32 +48,20 @@ class StructureMetadataBackendManager:
     ) -> None:
         """Verify the metadata schema exists and create tables if needed."""
         self._verify_schema_exists(schema=metadata_schema)
-
-        state_table_exists = self._table_exists(
-            schema=metadata_schema,
-            table=NLD_STRUCTURE_STATE_TABLE,
+        self._ensured_backend_tables.ensure_table(
+            connector=self._connector,
+            model_class=StructureMetadataRow,
+            schema_name=metadata_schema,
+            table_name=NLD_STRUCTURE_STATE_TABLE,
+            track_timestamps=True,
         )
-        if not state_table_exists:
-            self._model_manager.create_table(
-                model_class=StructureMetadataRow,
-                schema_name=metadata_schema,
-                table_name=NLD_STRUCTURE_STATE_TABLE,
-                table_exists="skip",
-                track_timestamps=True,
-            )
-
-        history_table_exists = self._table_exists(
-            schema=metadata_schema,
-            table=NLD_STRUCTURE_HISTORY_TABLE,
+        self._ensured_backend_tables.ensure_table(
+            connector=self._connector,
+            model_class=StructureHistoryRow,
+            schema_name=metadata_schema,
+            table_name=NLD_STRUCTURE_HISTORY_TABLE,
+            track_timestamps=True,
         )
-        if not history_table_exists:
-            self._model_manager.create_table(
-                model_class=StructureHistoryRow,
-                schema_name=metadata_schema,
-                table_name=NLD_STRUCTURE_HISTORY_TABLE,
-                table_exists="skip",
-                track_timestamps=True,
-            )
 
     def ensure_deploy_run_table(
         self,
@@ -77,18 +72,13 @@ class StructureMetadataBackendManager:
         Ensured only by the ``nld structure deploy`` path — the flow
         path records its runs in its own deployment table.
         """
-        run_table_exists = self._table_exists(
-            schema=metadata_schema,
-            table=NLD_STRUCTURE_DEPLOY_RUN_TABLE,
+        self._ensured_backend_tables.ensure_table(
+            connector=self._connector,
+            model_class=StructureDeployRunRow,
+            schema_name=metadata_schema,
+            table_name=NLD_STRUCTURE_DEPLOY_RUN_TABLE,
+            track_timestamps=True,
         )
-        if not run_table_exists:
-            self._model_manager.create_table(
-                model_class=StructureDeployRunRow,
-                schema_name=metadata_schema,
-                table_name=NLD_STRUCTURE_DEPLOY_RUN_TABLE,
-                table_exists="skip",
-                track_timestamps=True,
-            )
 
     def insert_deploy_run(
         self,
@@ -260,17 +250,13 @@ class StructureMetadataBackendManager:
         schema: str,
     ) -> None:
         """Verify the schema exists, raising an error if it does not."""
-        if not self._connector.does_schema_exist(schema=schema):
+        schema_exists = self._ensured_backend_tables.does_schema_exist(
+            connector=self._connector,
+            schema_name=schema,
+        )
+        if not schema_exists:
             msg = (
                 f"Schema '{schema}' does not exist. "
                 f"Create the schema before running structure deploy."
             )
             raise NldRuntimeException(msg)
-
-    def _table_exists(
-        self,
-        schema: str,
-        table: str,
-    ) -> bool:
-        """Check if a table exists via the standard connector method."""
-        return self._connector.does_object_exist(f"{schema}.{table}")

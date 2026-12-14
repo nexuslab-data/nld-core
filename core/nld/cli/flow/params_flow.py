@@ -306,6 +306,22 @@ state_compute_only = click.option(
     ),
 )
 
+execution_period = click.option(
+    "--period",
+    "execution_period",
+    type=str,
+    default=None,
+    help=(
+        "Run the flow for a period of its scheduling, as a backfill: a date "
+        "(2026-12-13), an ISO week (2026-W50), a month (2026-12) or, for an "
+        "hourly calendar, the local time of a tick (2026-12-13T02:00+01:00). "
+        "<from>..<to> runs every period of the range in order, both ends "
+        "included, and stops at the first failure; a range needs a "
+        "by_target_period flow. The flow needs a calendar or a daily, weekly "
+        "or monthly frequency in the active environment. Requires --name."
+    ),
+)
+
 state_compute_persist = click.option(
     "--persist",
     "persist",

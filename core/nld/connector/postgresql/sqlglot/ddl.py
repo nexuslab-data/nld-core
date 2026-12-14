@@ -227,6 +227,64 @@ class PostgreSQLSqlglotDDLBuilder(BaseSqlglotDDLBuilder):
                 array_position(ix.indkey, a.attnum)
         """
 
+    def build_bound_dependents_query(
+        self,
+        schema: str,
+        object_names: list[str],
+    ) -> str:
+        """Build the query listing the objects bound to tables or views.
+
+        pg_depend records the binding by object id, so it survives a
+        rename. A rule, policy, constraint, trigger or column default is
+        one element of a relation: it is left out when that relation is
+        itself in the list. Publications are the only dependents recorded
+        as automatic that are not part of the table.
+        """
+        name_literals = ", ".join(self._literal(name) for name in object_names)
+        return f"""
+            WITH target AS (
+                SELECT c.oid
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = {self._literal(schema)}
+                  AND c.relname IN ({name_literals})
+            )
+            SELECT DISTINCT
+                CASE
+                    WHEN rule.oid IS NOT NULL
+                    THEN pg_describe_object('pg_class'::regclass, rule.ev_class, 0)
+                    ELSE pg_describe_object(d.classid, d.objid, 0)
+                END AS dependent
+            FROM pg_depend d
+            JOIN target ON target.oid = d.refobjid
+            LEFT JOIN pg_rewrite rule
+                ON d.classid = 'pg_rewrite'::regclass AND rule.oid = d.objid
+            LEFT JOIN pg_policy policy
+                ON d.classid = 'pg_policy'::regclass AND policy.oid = d.objid
+            LEFT JOIN pg_constraint con
+                ON d.classid = 'pg_constraint'::regclass AND con.oid = d.objid
+            LEFT JOIN pg_trigger trig
+                ON d.classid = 'pg_trigger'::regclass AND trig.oid = d.objid
+            LEFT JOIN pg_attrdef def
+                ON d.classid = 'pg_attrdef'::regclass AND def.oid = d.objid
+            WHERE d.refclassid = 'pg_class'::regclass
+              AND (
+                  d.deptype = 'n'
+                  OR d.classid = 'pg_publication_rel'::regclass
+              )
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM target owner
+                  WHERE owner.oid = COALESCE(
+                      rule.ev_class,
+                      policy.polrelid,
+                      con.conrelid,
+                      trig.tgrelid,
+                      def.adrelid
+                  )
+              )
+        """
+
     def build_dependent_views_query(
         self,
         schema: str,
@@ -254,6 +312,33 @@ class PostgreSQLSqlglotDDLBuilder(BaseSqlglotDDLBuilder):
               AND dependent.relkind = 'v'
               AND dependent.relname <> source.relname
               AND d.deptype = 'n'
+        """
+
+    def build_row_security_query(
+        self,
+        schema: str,
+        object_name: str,
+    ) -> str:
+        """Build the query listing the row security attached to a table."""
+        return f"""
+            WITH target AS (
+                SELECT c.oid, c.relrowsecurity, c.relforcerowsecurity
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = {self._literal(schema)}
+                  AND c.relname = {self._literal(object_name)}
+            )
+            SELECT 'row level security' AS element
+            FROM target
+            WHERE relrowsecurity
+            UNION ALL
+            SELECT 'forced row level security' AS element
+            FROM target
+            WHERE relforcerowsecurity
+            UNION ALL
+            SELECT 'policy ' || quote_ident(p.polname) AS element
+            FROM pg_policy p
+            JOIN target ON target.oid = p.polrelid
         """
 
     def build_all_dependent_views_query(

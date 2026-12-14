@@ -15,6 +15,8 @@ from .data_flow_state_task import (
     FlowStateIncrementalGetStateTask,
 )
 from .data_flow_task import DataFlowTask
+from .data_flow_validate_task import DataFlowValidateTask
+from .execution_period_assigner import ExecutionPeriodAssigner
 
 __all__ = [
     "AbstractDataFlowStateTask",
@@ -23,6 +25,8 @@ __all__ = [
     "DataFlowInfoTask",
     "DataFlowListTask",
     "DataFlowTask",
+    "DataFlowValidateTask",
+    "ExecutionPeriodAssigner",
     "FlowStateExecutionGetHistoryTask",
     "FlowStateExecutionGetStateTask",
     "FlowStateExecutionGetStepsTask",

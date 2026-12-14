@@ -10,14 +10,24 @@ from nld.flow.task import (
     DataFlowExecutionTask,
     DataFlowInfoTask,
     DataFlowListTask,
+    DataFlowValidateTask,
     FlowStateIncrementalComputeTask,
 )
 from nld.flow.task.data_flow_deploy_task import FlowDeployTask
 from nld.logging import StandardNldFormatter
+from nld.scheduling import NldExecutionPeriodError, split_period_range
 from nld.task.task_utils import execute_task
 
 from . import params_flow
 from .state_flow import state as state_group
+
+# The options a --period range refuses, with the parameter each one sets.
+_PERIOD_RANGE_CONFLICTING_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("--full", "full"),
+    ("--periods", "periods"),
+    ("--period-from", "period_from"),
+    ("--period-to", "period_to"),
+)
 
 
 @click.group(name="flow", no_args_is_help=True)
@@ -79,6 +89,31 @@ def flow_deps(ctx: Any, **kwargs: Any) -> tuple[bool, Any]:
 
 @requires_wrapper.nld_command(
     group=flow,
+    command_name="validate",
+    logger_formatter=StandardNldFormatter(),
+    silent_completion=True,
+    with_project=True,
+)
+@params.nld_root_folder_path
+def flow_validate(ctx: Any, **kwargs: Any) -> Any:
+    """Check that every flow and structure model reference resolves.
+
+    Each flow target structure and predecessor, and both sides of every
+    structure model link, must name a structure the project declares,
+    fully qualified or relative to the namespace declaring the reference.
+    The check reads the repository only and exits 1 on a dangling
+    reference, so CI can gate on it.
+    """
+    result = execute_task(DataFlowValidateTask)
+    if result is False:
+        # A non-zero exit is what lets CI gate on a dangling reference
+        # without parsing output.
+        ctx.exit(1)
+    return result
+
+
+@requires_wrapper.nld_command(
+    group=flow,
     command_name="execute",
     completion_label="Flow execution",
     logger_formatter=StandardNldFormatter(),
@@ -99,6 +134,7 @@ def flow_deps(ctx: Any, **kwargs: Any) -> tuple[bool, Any]:
 @params_flow.with_views
 @params_flow.state_compute_only
 @params_flow.planned_state_policy
+@params_flow.execution_period
 def flow_execute(
     ctx: click.Context,
     **kwargs: Any,
@@ -117,6 +153,10 @@ def flow_execute(
     any per-connection profile pinned in the flow definition; when it is
     omitted, each connection falls back to its definition profile and then
     to its default profile.
+
+    --period runs the flow for a period of its scheduling instead of the
+    one determined from the clock and its predecessors, and
+    <from>..<to> runs a by_target_period flow once per period of the range.
     """
     from nld.task.context import NldExecutionContext
 
@@ -124,6 +164,13 @@ def flow_execute(
     task_params = nld_execution_context.task_request.get_parameters()
 
     name = task_params.get("name")
+
+    execution_period: str | None = task_params.get("execution_period")
+    if execution_period is not None:
+        _check_execution_period_usage(
+            task_params=task_params,
+            execution_period=execution_period,
+        )
 
     if task_params.get("state_compute_only"):
         # State compute is a single-flow operation backed by the same
@@ -146,6 +193,45 @@ def flow_execute(
         )
 
     return execute_task(DataFlowExecutionTask)
+
+
+def _check_execution_period_usage(
+    task_params: dict[str, Any],
+    execution_period: str,
+) -> None:
+    """Refuse the options a ``--period`` run cannot combine with.
+
+    A single period combines with --full, --periods, --period-from and
+    --period-to and is only recorded; a range defines the runs, so it
+    refuses them.
+
+    Raises:
+        click.UsageError: If an option conflicts with ``--period``.
+    """
+    if task_params.get("name") is None:
+        raise click.UsageError("--period requires --name.")
+    if task_params.get("downstream") or task_params.get("upstream"):
+        raise click.UsageError(
+            "--period is incompatible with --downstream / --upstream.",
+        )
+    if task_params.get("state_compute_only"):
+        raise click.UsageError("--period is incompatible with --state-compute-only.")
+    try:
+        period_range = split_period_range(execution_period)
+    except NldExecutionPeriodError as error:
+        raise click.UsageError(error.message) from error
+    if period_range is None:
+        return
+    conflicting_options = [
+        option
+        for option, parameter_name in _PERIOD_RANGE_CONFLICTING_OPTIONS
+        if task_params.get(parameter_name)
+    ]
+    if conflicting_options:
+        raise click.UsageError(
+            f"A --period range defines the runs: it is incompatible with "
+            f"{', '.join(conflicting_options)}.",
+        )
 
 
 @requires_wrapper.nld_command(

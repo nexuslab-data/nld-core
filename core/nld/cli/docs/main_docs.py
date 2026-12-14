@@ -67,12 +67,15 @@ def docs_deploy(ctx: Any, **kwargs: Any) -> tuple[bool, Any]:
 )
 @params_docs.target_folder
 @params_docs.environment
+@params_docs.profile_name
+@params_docs.history_runs
 @params_docs.host
 @params_docs.port
 @params_docs.no_state
 @params_docs.no_build
 @params_docs.open_browser
-@params_docs.state_ttl
+@params_docs.sync_interval
+@params_docs.state_store
 @params.nld_root_folder_path
 def docs_serve(ctx: Any, **kwargs: Any) -> tuple[bool, Any]:
     """Serve the documentation locally, with the live-state API enabled."""

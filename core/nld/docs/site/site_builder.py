@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import shutil
@@ -11,10 +12,15 @@ ASSET_PACKAGE: str = "nld.docs.site.assets"
 ASSET_FILE_NAMES: tuple[str, ...] = (
     "index.html",
     "styles.css",
+    "cockpit.js",
     "app.js",
     "nld_mark.svg",
     "nld_avatar.svg",
 )
+
+INDEX_FILE_NAME: str = "index.html"
+# The title index.html ships with, replaced by the project's name on build.
+INDEX_PLACEHOLDER_TITLE: str = "<title>nld docs</title>"
 
 SNAPSHOT_JSON_FILE_NAME: str = "snapshot.json"
 SITE_CONFIG_FILE_NAME: str = "docs.config.json"
@@ -92,6 +98,9 @@ class DocsSiteBuilder:
             with resources.as_file(source) as source_path:
                 shutil.copyfile(source_path, destination)
             written.append(destination)
+        self._write_title(
+            title=snapshot.project.display_name or snapshot.project.name,
+        )
 
         written.append(self._write_snapshot(snapshot=snapshot))
         written.append(self._write_snapshot_script(snapshot=snapshot))
@@ -108,6 +117,20 @@ class DocsSiteBuilder:
             written.append(self._write_readme(snapshot=snapshot))
 
         return written
+
+    def _write_title(self, title: str) -> None:
+        """Name the browser tab after the project, before any script runs."""
+        path = os.path.join(self.target_folder_path, INDEX_FILE_NAME)
+        with open(path, encoding="utf-8") as file_handle:
+            page = file_handle.read()
+        with open(path, "w", encoding="utf-8") as file_handle:
+            file_handle.write(
+                page.replace(
+                    INDEX_PLACEHOLDER_TITLE,
+                    f"<title>{html.escape(title)}</title>",
+                    1,
+                )
+            )
 
     def write_config(
         self,

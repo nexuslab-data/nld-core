@@ -549,7 +549,7 @@ class NldNamedBaseModel(NldBaseModel):
         annotation = field_info.annotation
 
         if hasattr(annotation, "__origin__") and annotation.__origin__ is type(None):  # type: ignore[union-attr]
-            return None  # type: ignore[no-any-return]
+            return None
 
         from typing import get_args, get_origin
 

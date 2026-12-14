@@ -1,7 +1,5 @@
-from sqlglot import exp
-
 from nld.utils.sqlglot.base_dml import BaseSqlglotDMLBuilder
-from nld.utils.sqlglot.utils import quote_identifier, quote_table
+from nld.utils.sqlglot.utils import SqlExpr, quote_identifier, quote_table
 
 
 class BigQuerySqlglotDMLBuilder(BaseSqlglotDMLBuilder):
@@ -57,7 +55,7 @@ class BigQuerySqlglotDMLBuilder(BaseSqlglotDMLBuilder):
     def build_delete_where_query(
         self,
         table_path: str,
-        condition: exp.Expression,
+        condition: SqlExpr,
     ) -> str:
         """Build the DELETE with backtick-quoted table and column identifiers.
 

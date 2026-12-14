@@ -1,3 +1,5 @@
+import re
+import shlex
 import sys
 from typing import Any
 
@@ -6,10 +8,13 @@ from nld.connector.base.config_source import (
 )
 from nld.connector.base.exceptions import (
     UnavailableConnectionConfigException,
+    UnsafeEnvironmentVariableNameException,
 )
 from nld.parameters import ExecutionParameterDefinition
 from nld.task import BaseRunStatus, StandardTask
 from nld.task.context import NldExecutionContext
+
+_SAFE_ENV_VAR_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 
 
 class ConnectionExportEnvironmentVariablesTask(StandardTask):
@@ -39,7 +44,7 @@ class ConnectionExportEnvironmentVariablesTask(StandardTask):
         profile_name: str | None,
     ) -> list[str]:
         """Build the list of export statements for the connection."""
-        key_prefix = f"{DATA_CONNECTION_ENV_VAR_PREFIX}__{connection_name.upper()}"
+        key_prefix = f"{DATA_CONNECTION_ENV_VAR_PREFIX}__{connection_name}"
 
         connection_config = (
             self.execution_context.connection_configs.get_connection_config(
@@ -49,17 +54,35 @@ class ConnectionExportEnvironmentVariablesTask(StandardTask):
 
         params = connection_config.get_parameters_for_profile(profile_name=profile_name)
 
-        statements = []
+        # A profile can repeat the connection-level settings, so they share one
+        # mapping with the parameters and each variable is exported only once.
+        settings: dict[str, Any] = {"type": connection_config.type}
+        if connection_config.custom_connector is not None:
+            settings["custom_connector"] = connection_config.custom_connector
+        settings.update(sorted(params.items()))
 
-        type_env_var_name = f"{key_prefix}__TYPE".replace("-", "_")
-        statements.append(f'export {type_env_var_name}="{connection_config.type}"')
+        return [
+            self._build_export_statement(
+                f"{key_prefix}__{key}",
+                value=value,
+            )
+            for key, value in settings.items()
+        ]
 
-        for key, value in sorted(params.items()):
-            env_var_name = f"{key_prefix}__{key.upper()}".replace("-", "_")
-            escaped_value = str(value).replace('"', '\\"')
-            statements.append(f'export {env_var_name}="{escaped_value}"')
+    @staticmethod
+    def _build_export_statement(
+        name: str,
+        value: Any,
+    ) -> str:
+        """Build one export statement that is safe to pass to ``eval``.
 
-        return statements
+        The shell must assign the configured value as is, since a
+        password is not under the control of the person who loads it.
+        """
+        env_var_name = name.upper().replace("-", "_")
+        if _SAFE_ENV_VAR_NAME.fullmatch(env_var_name) is None:
+            raise UnsafeEnvironmentVariableNameException(env_var_name)
+        return f"export {env_var_name}={shlex.quote(str(value))}"
 
     def run(  # type: ignore[override]
         self,
@@ -98,6 +121,8 @@ class ConnectionExportEnvironmentVariablesTask(StandardTask):
         except UnavailableConnectionConfigException:
             self.log_error(f"Connection '{connection_name}' not found")
             run_status = BaseRunStatus.FAIL.value
+        except UnsafeEnvironmentVariableNameException:
+            raise
         except Exception as exc:
             self.log_error(f"Error exporting connection '{connection_name}': {exc}")
             run_status = BaseRunStatus.FAIL.value

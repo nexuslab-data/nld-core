@@ -22,6 +22,8 @@ POSTGRESQL_DEPLOY_CAPABILITIES = ConnectorDeployCapabilities(
         POSTGRESQL_CONNECTOR_DEFINITION.comparable_data_type_aliases
     ),
     enforce_field_order_default=True,
+    masking_policies=False,
+    rebuild_in_transaction=True,
     rename_column_in_place=True,
     rename_table_in_place=True,
 )

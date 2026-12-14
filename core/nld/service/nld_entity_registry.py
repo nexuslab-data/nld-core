@@ -6,6 +6,7 @@ from nld.flow.definition.flow_definition import (
     DataFlowDefinition,
     NamespacedDataFlowDefinition,
 )
+from nld.governance.masking import MaskingPolicy, NamespacedMaskingPolicy
 from nld.governance.ownership import (
     FlowOwner,
     NamespacedFlowOwner,
@@ -81,6 +82,7 @@ class EntityTypeNames:
     # Governance entities
     STRUCTURE_OWNER = "structure_owner"
     FLOW_OWNER = "flow_owner"
+    MASKING_POLICY = "masking_policy"
 
 
 # Define all entity definitions
@@ -207,6 +209,14 @@ ALL_ENTITY_DEFINITIONS = [
         search_direction="parents",
         category=ENTITY_CATEGORY_GOVERNANCE,
         display_name="Flow Owner",
+    ),
+    EntityDefinition(
+        name=EntityTypeNames.MASKING_POLICY,
+        model_type=MaskingPolicy,
+        folder_name="governance/masking_policy",
+        search_direction="parents",
+        category=ENTITY_CATEGORY_GOVERNANCE,
+        display_name="Masking Policy",
     ),
 ]
 
@@ -1244,3 +1254,20 @@ class NldEntityRegistry(EntityProvider):
             model=wrapper.model,
             namespace=wrapper.namespace,
         )
+
+    # Masking Policy methods
+    def get_masking_policy_dict(
+        self, namespace: str | None = None
+    ) -> dict[str, NamespacedMaskingPolicy]:
+        wrappers_dict = self.get_entities_as_dict(
+            entity_type=EntityTypeNames.MASKING_POLICY,
+            namespace=namespace,
+            use_search_direction=True,
+        )
+        return {
+            key: NamespacedMaskingPolicy(
+                model=wrapper.model,
+                namespace=wrapper.namespace,
+            )
+            for key, wrapper in wrappers_dict.items()
+        }

@@ -41,8 +41,8 @@ class NldProjectCatalog(NldBaseModel):
 
     Example:
         >>> catalog = NldProjectCatalog.from_yaml("ops/scheduling")
-        >>> catalog.get_entry("clh_business_dwh").predecessors
-        ['clh_acquisition_opendata', 'clh_acquisition_web_hr']
+        >>> catalog.get_entry("business_dwh").predecessors
+        ['acquisition_crm', 'acquisition_sales']
     """
 
     projects_base_path: str | None = PydanticField(

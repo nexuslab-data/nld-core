@@ -33,10 +33,13 @@ class ColumnProfileSpec(NldBaseModel):
 
     Carries only what profiling needs — the physical column name and its
     database data type (used to decide whether a min/max range is meaningful).
+    When ``measure_values`` is False the column keeps its counts only: no
+    min/max and no distribution query reads its values.
     """
 
     name: str
     data_type: str | None = None
+    measure_values: bool = True
 
 
 class ProfiledValue(NldBaseModel):
@@ -157,7 +160,9 @@ class SQLConnectorDataProfiler[CONNECTOR: SQLDataConnector[Any]](
             "audit_coverage",
         )
 
-        minmax_columns = [c.name for c in columns if self._has_range(c.data_type)]
+        minmax_columns = [
+            c.name for c in columns if c.measure_values and self._has_range(c.data_type)
+        ]
         minmax = (
             self._fetch_one(
                 builder.build_audit_min_max_query(
@@ -183,7 +188,11 @@ class SQLConnectorDataProfiler[CONNECTOR: SQLDataConnector[Any]](
                 position = minmax_columns.index(spec.name)
                 column.min = self._coerce(minmax.get(f"min_{position}"))
                 column.max = self._coerce(minmax.get(f"max_{position}"))
-            if distinct is not None and 0 < distinct <= low_cardinality_threshold:
+            if (
+                spec.measure_values
+                and distinct is not None
+                and 0 < distinct <= low_cardinality_threshold
+            ):
                 column.distribution = self._profile_distribution(
                     builder,
                     schema_name,
@@ -216,8 +225,11 @@ class SQLConnectorDataProfiler[CONNECTOR: SQLDataConnector[Any]](
         self._connector.log_debug(f"Running audit query '{name}'")
         result = self._connector.execute_query(QueryWrapper(query=query, name=name))
         if not result.succeeded():
+            # Engines put the reason of a failed query in the result data,
+            # never in the message, which stays empty on that path.
+            error_message = result.get_error_message() or result.message
             raise RuntimeError(
-                f"Audit query '{name}' failed: {result.message or 'unknown error'}"
+                f"Audit query '{name}' failed: {error_message or 'unknown error'}"
             )
         return result.get_result_records()
 

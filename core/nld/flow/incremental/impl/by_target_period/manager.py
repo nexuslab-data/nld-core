@@ -1,5 +1,6 @@
 import datetime
-from typing import Any
+import zoneinfo
+from typing import Any, ClassVar
 
 import sqlglot
 from sqlglot import exp
@@ -43,8 +44,11 @@ from nld.flow.incremental.models import (
     IncrementalStateStatus,
 )
 from nld.flow.utils import FlowLoadingStrategies
+from nld.parameters.execution_params_def import ExecutionParameterDefinition
 from nld.structure import Structure
+from nld.utils import get_scheduling_period_start
 from nld.utils.datetime_util import get_current_datetime, normalize_to_utc
+from nld.utils.sqlglot.utils import SqlExpr
 
 
 class ByTargetPeriodStateManager(
@@ -64,9 +68,26 @@ class ByTargetPeriodStateManager(
     last scan (``discovered``) or a window of the last periods
     (``rolling``). Every DELTA also retries the periods still pending from
     earlier runs (failed, or discovered but not processed yet).
+
+    A ``rolling`` window ends at the period the execution serves (ADR 0007):
+    the window of its tick ``scheduled_at``, else of the first day of its
+    ``period_key`` in the flow's calendar, else of the wall clock. A run
+    that serves a past period, such as a backfill, rolls the same window as
+    the on-time run did.
     """
 
     flow_incremental_logic = BY_TARGET_PERIOD_FLOW_INCREMENTAL_LOGIC
+    param_definitions: ClassVar[list[str | ExecutionParameterDefinition]] = [
+        *IncrementalStateManager.param_definitions,
+        ExecutionParameterDefinition(
+            name="scheduled_at",
+            mandatory=False,
+        ),
+        ExecutionParameterDefinition(
+            name="period_key",
+            mandatory=False,
+        ),
+    ]
 
     def __init__(
         self,
@@ -354,7 +375,7 @@ class ByTargetPeriodStateManager(
                 {
                     name: None
                     for name in self.options.calendar.get_rolling_keys(
-                        moment=get_current_datetime(),
+                        moment=self._get_rolling_moment(),
                         lookback_periods=self.options.get_lookback_periods(),
                         include_current_period=bool(
                             self.options.include_current_period,
@@ -367,6 +388,30 @@ class ByTargetPeriodStateManager(
             if name not in perimeter:
                 perimeter[name] = latest_state.periods[name].last_source_modified_at
         return perimeter
+
+    def _get_rolling_moment(self) -> datetime.datetime:
+        """Return the instant the rolling window ends at.
+
+        The tick of the period the execution serves, else the first day of
+        that period taken as a date in the flow's calendar, else the wall
+        clock. The first day is midnight in the calendar timezone, so the
+        window follows the period's date whatever the scheduling timezone.
+        """
+        scheduled_at: datetime.datetime | None = self.parameters.get("scheduled_at")
+        if scheduled_at is not None:
+            return scheduled_at
+        period_key: str | None = self.parameters.get("period_key")
+        if period_key is not None:
+            try:
+                period_start = get_scheduling_period_start(period_key)
+            except ValueError:
+                return get_current_datetime()
+            return datetime.datetime.combine(
+                period_start,
+                datetime.time.min,
+                tzinfo=zoneinfo.ZoneInfo(self.options.calendar.timezone),
+            )
+        return get_current_datetime()
 
     def _get_scanned_periods(self) -> dict[str, datetime.datetime | None]:
         """Return the periods of the source scan and record its timestamp."""
@@ -503,7 +548,7 @@ class ByTargetPeriodStateManager(
         self,
         target_structure: Structure | None,
         dialect: str,
-    ) -> exp.Expression | None:
+    ) -> SqlExpr | None:
         """Return the condition selecting the target rows of the run's periods."""
         if target_structure is None:
             return None

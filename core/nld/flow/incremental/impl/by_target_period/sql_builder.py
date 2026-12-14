@@ -6,6 +6,7 @@ from sqlglot.errors import ParseError
 
 from nld.structure import Field
 from nld.utils import NldStrEnum
+from nld.utils.sqlglot.utils import SqlExpr
 
 _DATE_TYPES = {
     exp.DataType.Type.DATE,
@@ -157,7 +158,7 @@ def build_period_condition(
     ranges: list[tuple[datetime.date, datetime.date]],
     column_kind: str,
     timezone: str,
-) -> exp.Expression:
+) -> SqlExpr:
     """Build the condition selecting the rows inside the period ranges.
 
     Each half-open range becomes ``column >= start AND column < end``, so
@@ -169,7 +170,7 @@ def build_period_condition(
             this=exp.Literal.number(1),
             expression=exp.Literal.number(0),
         )
-    conditions: list[exp.Expression] = []
+    conditions: list[SqlExpr] = []
     for start, end in ranges:
         conditions.append(
             exp.and_(
@@ -268,7 +269,7 @@ def build_period_scan_query(
         column_kind=period_column_kind,
         timezone=timezone,
     )
-    condition: exp.Expression = exp.Not(
+    condition: SqlExpr = exp.Not(
         this=exp.Is(
             this=period_column.copy(),
             expression=exp.Null(),
